@@ -38,3 +38,20 @@ func get_instrument(key: String) -> SampleInstrument:
 		if instrument.key == key:
 			return instrument
 	return null
+
+
+## 当前缓存里是否存在指定乐器键
+func has_instrument(key: String) -> bool:
+	return get_instrument(key) != null
+
+
+## 给界面下拉框用的乐器选项 `{ key, label, is_drum_kit }`
+func build_instrument_options() -> Array[Dictionary]:
+	var options: Array[Dictionary] = []
+	for instrument: SampleInstrument in instruments:
+		options.append({
+			"key": instrument.key,
+			"label": instrument.display_name if not instrument.display_name.is_empty() else instrument.key,
+			"is_drum_kit": instrument.is_drum_kit
+		})
+	return options
