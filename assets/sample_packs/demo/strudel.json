@@ -1,0 +1,104 @@
+{
+  "name": "Demo Builtin Library",
+  "_base": "",
+  "instruments": {
+    "piano": {
+      "display_name": "演示钢琴",
+      "regions": [
+        {
+          "generator": "sine",
+          "root_note": 60,
+          "note_range": [0, 127],
+          "velocity_range": [1, 127],
+          "gain_db": -8.0
+        }
+      ]
+    },
+    "bass": {
+      "display_name": "演示贝斯",
+      "regions": [
+        {
+          "generator": "bass_sine",
+          "root_note": 43,
+          "note_range": [0, 127],
+          "velocity_range": [1, 127],
+          "gain_db": -9.0
+        }
+      ]
+    },
+    "guitar": {
+      "display_name": "演示吉他",
+      "regions": [
+        {
+          "generator": "guitar_pluck",
+          "root_note": 52,
+          "note_range": [0, 127],
+          "velocity_range": [1, 127],
+          "gain_db": -8.0
+        }
+      ]
+    },
+    "keys": {
+      "display_name": "演示键盘",
+      "regions": [
+        {
+          "generator": "keys_square",
+          "root_note": 60,
+          "note_range": [0, 127],
+          "velocity_range": [1, 127],
+          "gain_db": -10.0
+        }
+      ]
+    },
+    "lead": {
+      "display_name": "演示主音",
+      "regions": [
+        {
+          "generator": "keys_square",
+          "root_note": 72,
+          "note_range": [0, 127],
+          "velocity_range": [1, 127],
+          "gain_db": -11.0
+        }
+      ]
+    },
+    "drums": {
+      "display_name": "演示鼓组",
+      "is_drum_kit": true,
+      "regions": [
+        {
+          "generator": "kick",
+          "root_note": 36,
+          "note_range": [35, 36],
+          "velocity_range": [1, 127],
+          "gain_db": -4.0,
+          "cut_group": "kick"
+        },
+        {
+          "generator": "snare",
+          "root_note": 38,
+          "note_range": [37, 40],
+          "velocity_range": [1, 127],
+          "gain_db": -8.0,
+          "cut_group": "snare"
+        },
+        {
+          "generator": "hat_closed",
+          "root_note": 42,
+          "note_range": [41, 44],
+          "velocity_range": [1, 127],
+          "gain_db": -14.0,
+          "cut_group": "hat"
+        },
+        {
+          "generator": "hat_open",
+          "root_note": 46,
+          "note_range": [45, 47],
+          "velocity_range": [1, 127],
+          "gain_db": -13.0,
+          "cut_group": "hat"
+        }
+      ]
+    }
+  }
+}
