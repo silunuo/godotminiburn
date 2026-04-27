@@ -1,0 +1,36 @@
+{
+  "models": [
+    {
+      "name": "heuristic_separate_small",
+      "task": "separate",
+      "relative_path": "heuristic/separate_small.txt",
+      "runtime": "builtin-heuristic",
+      "expected_sample_rate": 44100,
+      "enabled": true
+    },
+    {
+      "name": "heuristic_transcribe_small",
+      "task": "transcribe",
+      "relative_path": "heuristic/transcribe_small.txt",
+      "runtime": "builtin-heuristic",
+      "expected_sample_rate": 22050,
+      "enabled": true
+    },
+    {
+      "name": "demucs_mdx_q",
+      "task": "separate",
+      "relative_path": "demucs/mdx_q.onnx",
+      "runtime": "onnx",
+      "expected_sample_rate": 44100,
+      "enabled": false
+    },
+    {
+      "name": "basic_pitch_small",
+      "task": "transcribe",
+      "relative_path": "basicpitch/basic_pitch_test.onnx",
+      "runtime": "onnx",
+      "expected_sample_rate": 22050,
+      "enabled": false
+    }
+  ]
+}
