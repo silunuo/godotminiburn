@@ -1,30 +1,51 @@
 ## MainWindow - Godot MIDI 桌面工具主界面
-## 负责: 文件导入、轨道路由、播放控制、WAV 导出和原生辅助模块入口
+## 负责: 文件导入、轨道路由、播放控制、WAV 导出、原生任务面板和结果导入
 ## 场景结构:
 ##   MainWindow (Control) <- 挂此脚本
-##   └── MidiSampler (Node) <- 运行时动态创建
+##   ├── MidiSampler (Node) <- 运行时动态创建
+##   ├── PreviewPlayer (AudioStreamPlayer) <- 试听 stem 用
+##   └── NativeTaskService (Node) <- 原生任务轮询服务
 ## 路径: res://scripts/app/main_window.gd
 class_name MainWindow
 extends Control
 
 const DEMO_LIBRARY_PATH: String = "res://assets/sample_packs/demo/strudel.json"
 
-const INSTRUMENT_OPTIONS: Array[Dictionary] = [
+const DEFAULT_INSTRUMENT_OPTIONS: Array[Dictionary] = [
 	{ "key": "piano", "label": "钢琴" },
 	{ "key": "bass", "label": "贝斯" },
 	{ "key": "guitar", "label": "吉他" },
 	{ "key": "keys", "label": "键盘" },
 	{ "key": "drums", "label": "鼓组" },
-	{ "key": "lead", "label": "主音/合成" }
+	{ "key": "lead", "label": "主音" }
 ]
 
+const STEM_HINT_TO_INSTRUMENT: Dictionary = {
+	"drums": "drums",
+	"drum": "drums",
+	"percussion": "drums",
+	"bass": "bass",
+	"guitar": "guitar",
+	"keys": "keys",
+	"keyboard": "keys",
+	"piano": "piano",
+	"vocals": "lead",
+	"vocal": "lead",
+	"voice": "lead",
+	"lead": "lead",
+	"other": "piano"
+}
+
 
 # ============================================================
-# 基础模块
+# 服务层
 # ============================================================
 
-## MIDI 文件解析器
-var _parser: MidiParser = MidiParser.new()
+## 最近使用状态存档
+var _settings_store: AppSettingsStore = AppSettingsStore.new()
+
+## MIDI 适配加载器，优先试插件，失败再走内置解析
+var _midi_loader: MidiLoader = MidiLoader.new()
 
 ## 采样库导入器
 var _library_importer: SampleLibraryImporter = SampleLibraryImporter.new()
@@ -32,14 +53,20 @@ var _library_importer: SampleLibraryImporter = SampleLibraryImporter.new()
 ## 播放时钟与调度器
 var _transport: MidiTransport = MidiTransport.new()
 
-## 采样播放器
-var _sampler: MidiSampler = null
-
 ## WAV 导出器
 var _wav_exporter: WavExporter = WavExporter.new()
 
-## 原生辅助命令入口
+## 原生命令构建器
 var _native_runner: NativeTaskRunner = NativeTaskRunner.new()
+
+## 原生任务轮询服务
+var _task_service: NativeTaskService = null
+
+## 采样播放器
+var _sampler: MidiSampler = null
+
+## 结果 stem 试听播放器
+var _preview_player: AudioStreamPlayer = null
 
 
 # ============================================================
@@ -49,11 +76,26 @@ var _native_runner: NativeTaskRunner = NativeTaskRunner.new()
 ## 当前加载的 MIDI
 var _current_song: MidiSongData = null
 
-## 当前加载的采样库缓存
+## 当前采样库缓存
 var _current_library: SampleLibraryCache = null
 
 ## 当前轨道路由表
 var _track_routes: Array[Dictionary] = []
+
+## 最近一次任务结果 manifest
+var _last_result_manifest: Dictionary = {}
+
+## 最近一次任务结果里的 stem 列表
+var _last_result_stems: Array[Dictionary] = []
+
+## 最近一次任务结果里的 MIDI 轨列表
+var _last_result_tracks: Array[Dictionary] = []
+
+## 当前正在跑的任务 ID
+var _active_task_id: String = ""
+
+## 避免时间轴滑块同步时反复 seek
+var _syncing_position_slider: bool = false
 
 
 # ============================================================
@@ -78,15 +120,24 @@ var _time_label: Label
 
 ## 信息区
 var _status_label: Label
+var _backend_label: Label
 var _library_info_label: Label
 var _song_info_text: TextEdit
 var _track_list: VBoxContainer
 
-## 原生辅助区
+## 任务区
 var _audio_input_line: LineEdit
 var _native_output_dir_line: LineEdit
 var _native_exe_line: LineEdit
+var _task_status_label: Label
+var _task_progress_bar: ProgressBar
 var _native_log_text: TextEdit
+
+## 结果区
+var _result_summary_label: Label
+var _result_apply_button: Button
+var _result_preview_button: Button
+var _result_list: VBoxContainer
 
 ## 文件对话框
 var _midi_dialog: FileDialog
@@ -94,9 +145,7 @@ var _library_dialog: FileDialog
 var _export_dialog: FileDialog
 var _audio_dialog: FileDialog
 var _output_dir_dialog: FileDialog
-
-## 避免时间轴滑块在同步时反复 seek
-var _syncing_position_slider: bool = false
+var _exe_dialog: FileDialog
 
 
 # ============================================================
@@ -104,12 +153,14 @@ var _syncing_position_slider: bool = false
 # ============================================================
 
 func _ready() -> void:
-	_sampler_bootstrap()
+	_bootstrap_runtime_nodes()
 	_build_ui()
 	_bind_transport()
-	_load_demo_library()
+	_bind_task_service()
+	_restore_saved_state()
 	_refresh_transport_buttons()
-	_set_status("先导入 MIDI，或者先检查演示音色。")
+	_rebuild_result_rows()
+	_set_status("先导入 MIDI，或者先跑音频任务。")
 
 
 func _process(_delta: float) -> void:
@@ -117,17 +168,56 @@ func _process(_delta: float) -> void:
 
 
 # ============================================================
-# 启动与界面
+# 启动
 # ============================================================
 
-## 先把采样播放器挂到场景里，后面的 transport 和导出都依赖它
-func _sampler_bootstrap() -> void:
+## 先把运行时节点挂到场景里，后面的播放和任务都靠这些节点跑
+func _bootstrap_runtime_nodes() -> void:
 	_sampler = MidiSampler.new()
 	_sampler.name = "MidiSampler"
 	add_child(_sampler)
 
+	_preview_player = AudioStreamPlayer.new()
+	_preview_player.name = "PreviewPlayer"
+	add_child(_preview_player)
 
-## 代码生成主界面，减少首版手动场景接线
+	_task_service = NativeTaskService.new()
+	_task_service.name = "NativeTaskService"
+	_task_service.runner = _native_runner
+	add_child(_task_service)
+
+
+## 读取最近使用状态，尽量把上次现场还原回来
+func _restore_saved_state() -> void:
+	_native_output_dir_line.text = _settings_store.get_native_output_root()
+	if _native_output_dir_line.text.is_empty():
+		_native_output_dir_line.text = _native_runner.default_output_root()
+
+	_native_exe_line.text = _settings_store.get_native_executable()
+	if _native_exe_line.text.is_empty():
+		_native_exe_line.text = _native_runner.resolve_executable_path()
+
+	_audio_input_line.text = _settings_store.get_last_audio_input()
+
+	var library_path: String = _settings_store.get_recent_library()
+	var library_loaded: bool = false
+	if not library_path.is_empty() and FileAccess.file_exists(library_path):
+		library_loaded = _import_library(library_path)
+	if not library_loaded:
+		_load_demo_library()
+
+	var midi_path: String = _settings_store.get_recent_midi()
+	if not midi_path.is_empty() and FileAccess.file_exists(midi_path):
+		_load_song_from_path(midi_path)
+
+	_update_backend_label()
+
+
+# ============================================================
+# 界面
+# ============================================================
+
+## 代码生成主界面，省掉首版场景手工接线
 func _build_ui() -> void:
 	set_anchors_preset(Control.PRESET_FULL_RECT)
 
@@ -164,7 +254,6 @@ func _build_ui() -> void:
 
 	split.add_child(_build_left_panel())
 	split.add_child(_build_right_panel())
-
 	_build_dialogs()
 
 
@@ -179,13 +268,13 @@ func _build_header() -> VBoxContainer:
 	box.add_child(title)
 
 	var subtitle: Label = Label.new()
-	subtitle.text = "MIDI 播放、采样映射、实时导出、原生辅助接口"
+	subtitle.text = "MIDI 播放、采样映射、实时导出、离线音频转多轨 MIDI"
 	subtitle.modulate = Color(0.78, 0.84, 0.86)
 	box.add_child(subtitle)
 	return box
 
 
-## 文件导入条
+## 文件操作栏
 func _build_file_bar() -> HBoxContainer:
 	var row: HBoxContainer = HBoxContainer.new()
 	row.add_theme_constant_override("separation", 10)
@@ -202,7 +291,7 @@ func _build_file_bar() -> HBoxContainer:
 	return row
 
 
-## 播放控制条
+## 播放控制栏
 func _build_transport_bar() -> HBoxContainer:
 	var row: HBoxContainer = HBoxContainer.new()
 	row.add_theme_constant_override("separation", 10)
@@ -239,7 +328,7 @@ func _build_transport_bar() -> HBoxContainer:
 	return row
 
 
-## 时间轴与时长显示
+## 时间轴和时长显示
 func _build_position_bar() -> HBoxContainer:
 	var row: HBoxContainer = HBoxContainer.new()
 	row.add_theme_constant_override("separation", 10)
@@ -259,7 +348,7 @@ func _build_position_bar() -> HBoxContainer:
 	return row
 
 
-## 左侧信息与轨道路由区
+## 左侧信息和轨道路由区
 func _build_left_panel() -> PanelContainer:
 	var panel: PanelContainer = PanelContainer.new()
 	panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -273,9 +362,13 @@ func _build_left_panel() -> PanelContainer:
 	_library_info_label.text = "采样库：未加载"
 	box.add_child(_library_info_label)
 
+	_backend_label = Label.new()
+	_backend_label.text = "MIDI 后端：内置解析器"
+	box.add_child(_backend_label)
+
 	_song_info_text = TextEdit.new()
 	_song_info_text.editable = false
-	_song_info_text.custom_minimum_size = Vector2(0, 170)
+	_song_info_text.custom_minimum_size = Vector2(0, 190)
 	_song_info_text.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	box.add_child(_song_info_text)
 
@@ -295,7 +388,7 @@ func _build_left_panel() -> PanelContainer:
 	return panel
 
 
-## 右侧原生辅助接口区
+## 右侧任务和结果区
 func _build_right_panel() -> PanelContainer:
 	var panel: PanelContainer = PanelContainer.new()
 	panel.size_flags_horizontal = Control.SIZE_EXPAND_FILL
@@ -306,39 +399,76 @@ func _build_right_panel() -> PanelContainer:
 	panel.add_child(box)
 
 	var title: Label = Label.new()
-	title.text = "实验接口"
+	title.text = "任务面板"
 	box.add_child(title)
 
 	var note: Label = Label.new()
-	note.text = "这里先接原生辅助命令。当前 C++ 可执行文件还是占位实现。"
+	note.text = "这里负责 doctor、分离、转谱和整条 pipeline。任务完成后会把结果清单挂到下面。"
 	note.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
 	box.add_child(note)
 
 	_audio_input_line = _make_line_edit("")
 	_audio_input_line.placeholder_text = "输入音频路径"
-	_native_output_dir_line = _make_line_edit(ProjectSettings.globalize_path("user://native_jobs"))
-	_native_exe_line = _make_line_edit(ProjectSettings.globalize_path(NativeTaskRunner.DEFAULT_WINDOWS_CLI))
+	_native_output_dir_line = _make_line_edit(_native_runner.default_output_root())
+	_native_exe_line = _make_line_edit(_native_runner.resolve_executable_path())
 
 	box.add_child(_labeled_field("音频文件", _audio_input_line, "选择音频", Callable(self, "_open_audio_dialog")))
 	box.add_child(_labeled_field("输出目录", _native_output_dir_line, "选择目录", Callable(self, "_open_output_dir_dialog")))
-	box.add_child(_labeled_field("辅助命令", _native_exe_line, "", Callable()))
+	box.add_child(_labeled_field("辅助命令", _native_exe_line, "选择 EXE", Callable(self, "_open_exe_dialog")))
 
 	var command_row: HBoxContainer = HBoxContainer.new()
 	command_row.add_theme_constant_override("separation", 10)
-	command_row.add_child(_make_button("分离", Callable(self, "_run_separate")))
-	command_row.add_child(_make_button("转谱", Callable(self, "_run_transcribe")))
+	command_row.add_child(_make_button("Doctor", Callable(self, "_run_doctor")))
+	command_row.add_child(_make_button("Separate", Callable(self, "_run_separate")))
+	command_row.add_child(_make_button("Transcribe", Callable(self, "_run_transcribe")))
+	command_row.add_child(_make_button("Pipeline", Callable(self, "_run_pipeline")))
 	box.add_child(command_row)
+
+	_task_status_label = Label.new()
+	_task_status_label.text = "任务状态：空闲"
+	box.add_child(_task_status_label)
+
+	_task_progress_bar = ProgressBar.new()
+	_task_progress_bar.min_value = 0.0
+	_task_progress_bar.max_value = 100.0
+	_task_progress_bar.value = 0.0
+	box.add_child(_task_progress_bar)
 
 	_native_log_text = TextEdit.new()
 	_native_log_text.editable = false
-	_native_log_text.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	_native_log_text.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_native_log_text.custom_minimum_size = Vector2(0, 160)
 	box.add_child(_native_log_text)
 
+	var result_title: Label = Label.new()
+	result_title.text = "结果导入"
+	box.add_child(result_title)
+
+	_result_summary_label = Label.new()
+	_result_summary_label.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	_result_summary_label.text = "还没有任务结果"
+	box.add_child(_result_summary_label)
+
+	var result_action_row: HBoxContainer = HBoxContainer.new()
+	result_action_row.add_theme_constant_override("separation", 10)
+	_result_apply_button = _make_button("导入合并 MIDI", Callable(self, "_apply_result_merged_midi"))
+	_result_preview_button = _make_button("试听总混", Callable(self, "_preview_result_merged_midi"))
+	result_action_row.add_child(_result_apply_button)
+	result_action_row.add_child(_result_preview_button)
+	box.add_child(result_action_row)
+
+	var result_scroll: ScrollContainer = ScrollContainer.new()
+	result_scroll.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	result_scroll.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	box.add_child(result_scroll)
+
+	_result_list = VBoxContainer.new()
+	_result_list.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_result_list.add_theme_constant_override("separation", 8)
+	result_scroll.add_child(_result_list)
 	return panel
 
 
-## 构建文件对话框
+## 文件对话框
 func _build_dialogs() -> void:
 	_midi_dialog = FileDialog.new()
 	_midi_dialog.access = FileDialog.ACCESS_FILESYSTEM
@@ -376,6 +506,7 @@ func _build_dialogs() -> void:
 	])
 	_audio_dialog.file_selected.connect(func(path: String) -> void:
 		_audio_input_line.text = path
+		_settings_store.set_last_audio_input(path)
 	)
 	add_child(_audio_dialog)
 
@@ -385,15 +516,27 @@ func _build_dialogs() -> void:
 	_output_dir_dialog.title = "选择输出目录"
 	_output_dir_dialog.dir_selected.connect(func(path: String) -> void:
 		_native_output_dir_line.text = path
+		_settings_store.set_native_output_root(path)
 	)
 	add_child(_output_dir_dialog)
+
+	_exe_dialog = FileDialog.new()
+	_exe_dialog.access = FileDialog.ACCESS_FILESYSTEM
+	_exe_dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILE
+	_exe_dialog.title = "选择原生命令文件"
+	_exe_dialog.filters = PackedStringArray(["*.exe ; 可执行文件"])
+	_exe_dialog.file_selected.connect(func(path: String) -> void:
+		_native_exe_line.text = path
+		_settings_store.set_native_executable(path)
+	)
+	add_child(_exe_dialog)
 
 
 # ============================================================
 # 文件操作
 # ============================================================
 
-## 打开 MIDI 文件对话框
+## 打开 MIDI 对话框
 func _open_midi_dialog() -> void:
 	_midi_dialog.popup_centered_ratio(0.8)
 
@@ -403,52 +546,44 @@ func _open_library_dialog() -> void:
 	_library_dialog.popup_centered_ratio(0.8)
 
 
-## 打开导出路径对话框
+## 打开导出对话框
 func _open_export_dialog() -> void:
 	if _current_song == null:
 		_set_status("还没有 MIDI，先别导出。")
 		return
+	var export_dir: String = _settings_store.get_export_dir()
+	if not export_dir.is_empty():
+		_export_dialog.current_dir = export_dir
 	_export_dialog.current_file = "%s.wav" % _current_song.source_path.get_file().get_basename()
 	_export_dialog.popup_centered_ratio(0.8)
 
 
-## 打开实验接口里的音频选择器
+## 打开音频选择器
 func _open_audio_dialog() -> void:
 	_audio_dialog.popup_centered_ratio(0.8)
 
 
-## 打开实验接口里的输出目录选择器
+## 打开输出目录选择器
 func _open_output_dir_dialog() -> void:
 	_output_dir_dialog.popup_centered_ratio(0.8)
 
 
-## MIDI 文件选中后解析并刷新界面
+## 打开原生命令选择器
+func _open_exe_dialog() -> void:
+	_exe_dialog.popup_centered_ratio(0.8)
+
+
+## MIDI 文件选中后加载
 func _on_midi_file_selected(path: String) -> void:
-	var song: MidiSongData = _parser.parse_file(path)
-	if song == null:
-		_set_status("MIDI 解析失败：%s" % path)
-		return
-	if not song.has_note_events():
-		_set_status("这个 MIDI 没有可播放的音符事件。")
-		return
-
-	_current_song = song
-	_track_routes = _build_default_routes(song)
-	_sampler.ensure_route_buses(_track_routes)
-	_transport.load_song(song, _track_routes, _sampler)
-	_apply_route_audio_state()
-	_rebuild_track_rows()
-	_refresh_song_info()
-	_refresh_transport_buttons()
-	_set_status("已加载 MIDI：%s" % path.get_file())
+	_load_song_from_path(path)
 
 
-## 采样清单选中后导入缓存
+## 采样库清单选中后导入
 func _on_library_file_selected(path: String) -> void:
 	_import_library(path)
 
 
-## 导出路径选中后开始实时导出
+## 导出路径选中后开始导出
 func _on_export_file_selected(path: String) -> void:
 	var final_path: String = path
 	if final_path.get_extension().to_lower() != "wav":
@@ -456,12 +591,36 @@ func _on_export_file_selected(path: String) -> void:
 	_export_current_song(final_path)
 
 
-## 导入演示清单或用户清单
-func _import_library(path: String) -> void:
+## 载入 MIDI 并刷新整个播放层
+func _load_song_from_path(path: String) -> bool:
+	var song: MidiSongData = _midi_loader.load_song(path)
+	_update_backend_label()
+	if song == null:
+		_set_status("MIDI 解析失败：%s" % path)
+		return false
+	if not song.has_note_events():
+		_set_status("这个 MIDI 没有可播放的音符事件。")
+		return false
+
+	_current_song = song
+	_track_routes = _build_initial_routes(song)
+	_sampler.ensure_route_buses(_track_routes)
+	_transport.load_song(song, _track_routes, _sampler)
+	_apply_route_audio_state()
+	_rebuild_track_rows()
+	_refresh_song_info()
+	_refresh_transport_buttons()
+	_settings_store.set_recent_midi(path)
+	_set_status("已加载 MIDI：%s" % path.get_file())
+	return true
+
+
+## 导入采样库并刷新路由下拉框
+func _import_library(path: String) -> bool:
 	var result: Dictionary = _library_importer.import_manifest(path)
-	if not result.get("ok", false):
+	if not bool(result.get("ok", false)):
 		_set_status(str(result.get("error", "采样库导入失败")))
-		return
+		return false
 
 	_current_library = result.get("cache", null)
 	_sampler.set_library(_current_library)
@@ -469,10 +628,16 @@ func _import_library(path: String) -> void:
 		_current_library.library_name,
 		str(result.get("cache_path", ""))
 	]
+	_settings_store.set_recent_library(path)
+	_normalize_route_instruments()
+	_rebuild_track_rows()
+	_apply_route_audio_state()
+	_refresh_transport_buttons()
 	_set_status("采样库已导入：%s" % _current_library.library_name)
+	return true
 
 
-## 载入项目自带的演示清单
+## 载入项目自带演示采样库
 func _load_demo_library() -> void:
 	_import_library(DEMO_LIBRARY_PATH)
 
@@ -487,7 +652,7 @@ func _play_song() -> void:
 		_set_status("先打开一个 MIDI 文件。")
 		return
 	if _current_library == null:
-		_set_status("先导入采样库或先载入演示音色。")
+		_set_status("先导入采样库，或者先载入演示音色。")
 		return
 	_transport.play()
 	_refresh_transport_buttons()
@@ -527,7 +692,7 @@ func _on_position_slider_changed(value: float) -> void:
 	_update_time_label(value)
 
 
-## transport 发回播放头变化后同步滑块和时间
+## transport 回调播放头变化后同步滑块和时间
 func _on_playhead_changed(seconds: float) -> void:
 	_syncing_position_slider = true
 	_position_slider.value = seconds
@@ -545,26 +710,50 @@ func _on_playback_finished() -> void:
 # 轨道路由
 # ============================================================
 
-## 根据 MIDI 轨道内容生成首版默认映射
+## 先按默认规则建路由，再尝试套回上次缓存
+func _build_initial_routes(song: MidiSongData) -> Array[Dictionary]:
+	var routes: Array[Dictionary] = _build_default_routes(song)
+	var cached_routes: Array[Dictionary] = _settings_store.get_routes_for_song(song.source_path)
+	if cached_routes.size() == routes.size():
+		for route_index: int in range(routes.size()):
+			var cached_route: Dictionary = cached_routes[route_index]
+			routes[route_index]["instrument_key"] = _resolve_instrument_key_from_hint(
+				str(cached_route.get("instrument_key", routes[route_index]["instrument_key"]))
+			)
+			routes[route_index]["volume_db"] = float(cached_route.get("volume_db", 0.0))
+			routes[route_index]["mute"] = bool(cached_route.get("mute", false))
+			routes[route_index]["solo"] = bool(cached_route.get("solo", false))
+	return routes
+
+
+## 根据 MIDI 轨道内容生成默认映射
 func _build_default_routes(song: MidiSongData) -> Array[Dictionary]:
 	var routes: Array[Dictionary] = []
 	for track_index: int in range(song.tracks.size()):
 		var track: MidiTrackData = song.tracks[track_index]
-		var route: Dictionary = {
+		routes.append({
 			"track_index": track_index,
 			"track_name": track.name,
-			"instrument_key": _infer_instrument_key(track),
+			"instrument_key": _resolve_instrument_key_from_hint(_infer_instrument_key(track)),
 			"bus_name": "MIDI_%02d_%s" % [track_index + 1, _sanitize_name(track.name)],
 			"volume_db": 0.0,
 			"mute": false,
 			"solo": false,
 			"note_count": track.note_count
-		}
-		routes.append(route)
+		})
 	return routes
 
 
-## 按轨道重建控制行
+## 导入新采样库后，把现有乐器键压到当前可用范围里
+func _normalize_route_instruments() -> void:
+	for route_index: int in range(_track_routes.size()):
+		_track_routes[route_index]["instrument_key"] = _resolve_instrument_key_from_hint(
+			str(_track_routes[route_index].get("instrument_key", "piano"))
+		)
+	_persist_current_routes()
+
+
+## 轨道行重建
 func _rebuild_track_rows() -> void:
 	for child: Node in _track_list.get_children():
 		child.queue_free()
@@ -572,6 +761,7 @@ func _rebuild_track_rows() -> void:
 	if _current_song == null:
 		return
 
+	var instrument_options: Array[Dictionary] = _get_instrument_options()
 	for route: Dictionary in _track_routes:
 		var track_index: int = int(route.get("track_index", 0))
 		var track: MidiTrackData = _current_song.tracks[track_index]
@@ -585,7 +775,7 @@ func _rebuild_track_rows() -> void:
 
 		var name_label: Label = Label.new()
 		name_label.text = "%02d  %s" % [track_index + 1, track.name]
-		name_label.custom_minimum_size = Vector2(220, 0)
+		name_label.custom_minimum_size = Vector2(180, 0)
 		row.add_child(name_label)
 
 		var info_label: Label = Label.new()
@@ -594,10 +784,10 @@ func _rebuild_track_rows() -> void:
 		row.add_child(info_label)
 
 		var instrument_option: OptionButton = OptionButton.new()
-		instrument_option.custom_minimum_size = Vector2(140, 0)
+		instrument_option.custom_minimum_size = Vector2(150, 0)
 		var selected_index: int = 0
-		for option_index: int in range(INSTRUMENT_OPTIONS.size()):
-			var option: Dictionary = INSTRUMENT_OPTIONS[option_index]
+		for option_index: int in range(instrument_options.size()):
+			var option: Dictionary = instrument_options[option_index]
 			instrument_option.add_item(str(option.get("label", "")))
 			instrument_option.set_item_metadata(option_index, str(option.get("key", "")))
 			if str(option.get("key", "")) == str(route.get("instrument_key", "")):
@@ -613,10 +803,8 @@ func _rebuild_track_rows() -> void:
 		volume_slider.max_value = 6.0
 		volume_slider.step = 0.5
 		volume_slider.value = float(route.get("volume_db", 0.0))
-		volume_slider.custom_minimum_size = Vector2(130, 0)
-		volume_slider.value_changed.connect(
-			Callable(self, "_on_track_volume_changed").bind(track_index)
-		)
+		volume_slider.custom_minimum_size = Vector2(120, 0)
+		volume_slider.value_changed.connect(Callable(self, "_on_track_volume_changed").bind(track_index))
 		row.add_child(volume_slider)
 
 		var mute_box: CheckBox = CheckBox.new()
@@ -636,28 +824,32 @@ func _rebuild_track_rows() -> void:
 func _on_track_instrument_selected(selected: int, track_index: int, option: OptionButton) -> void:
 	_track_routes[track_index]["instrument_key"] = str(option.get_item_metadata(selected))
 	_sync_transport_routes()
-	_set_status("轨道 %02d 已切到 %s。" % [track_index + 1, str(option.get_item_text(selected))])
+	_persist_current_routes()
+	_set_status("轨道 %02d 已切到 %s。" % [track_index + 1, option.get_item_text(selected)])
 
 
 ## 音量变更
 func _on_track_volume_changed(value: float, track_index: int) -> void:
 	_track_routes[track_index]["volume_db"] = value
 	_apply_route_audio_state()
+	_persist_current_routes()
 
 
 ## 静音开关
 func _on_track_mute_toggled(enabled: bool, track_index: int) -> void:
 	_track_routes[track_index]["mute"] = enabled
 	_apply_route_audio_state()
+	_persist_current_routes()
 
 
 ## 独奏开关
 func _on_track_solo_toggled(enabled: bool, track_index: int) -> void:
 	_track_routes[track_index]["solo"] = enabled
 	_apply_route_audio_state()
+	_persist_current_routes()
 
 
-## 把路由同步回 transport 并刷新总线状态
+## 把路由同步回 transport
 func _sync_transport_routes() -> void:
 	_transport.routes = _track_routes.duplicate(true)
 	_apply_route_audio_state()
@@ -683,17 +875,19 @@ func _apply_route_audio_state() -> void:
 			muted = true
 		AudioServer.set_bus_mute(bus_index, muted)
 
-	_sync_transport_routes_if_needed()
-
-
-## 避免 transport 还没装歌时频繁复制路由
-func _sync_transport_routes_if_needed() -> void:
 	if _current_song != null:
 		_transport.routes = _track_routes.duplicate(true)
 
 
+## 把当前路由写回设置缓存
+func _persist_current_routes() -> void:
+	if _current_song == null:
+		return
+	_settings_store.set_routes_for_song(_current_song.source_path, _track_routes)
+
+
 # ============================================================
-# 导出与实验接口
+# 导出和原生任务
 # ============================================================
 
 ## 运行实时导出
@@ -704,75 +898,265 @@ func _export_current_song(output_path: String) -> void:
 	if _current_library == null:
 		_set_status("还没有采样库。")
 		return
-	_set_status("开始实时导出 WAV，导出期间会顺着整首歌跑一遍。")
+
+	_settings_store.set_export_dir(output_path.get_base_dir())
+	_set_status("开始实时导出 WAV，导出期间会把整首歌跑一遍。")
 	var result: Dictionary = await _wav_exporter.export_with_transport(_transport, output_path)
-	if result.get("ok", false):
+	if bool(result.get("ok", false)):
 		_set_status("WAV 导出完成：%s" % str(result.get("path", "")))
 	else:
 		_set_status(str(result.get("error", "WAV 导出失败")))
 	_refresh_transport_buttons()
 
 
-## 运行源分离占位命令
+## 跑 doctor
+func _run_doctor() -> void:
+	_run_native_command("doctor")
+
+
+## 跑分离
 func _run_separate() -> void:
 	_run_native_command("separate")
 
 
-## 运行转谱占位命令
+## 跑转谱
 func _run_transcribe() -> void:
 	_run_native_command("transcribe")
 
 
-## 统一执行原生命令
-func _run_native_command(command: String) -> void:
-	var audio_path: String = _audio_input_line.text.strip_edges()
+## 跑整条 pipeline
+func _run_pipeline() -> void:
+	_run_native_command("pipeline")
+
+
+## 统一启动原生任务
+func _run_native_command(command: String, audio_override: String = "") -> void:
+	var audio_path: String = audio_override.strip_edges()
 	if audio_path.is_empty():
+		audio_path = _audio_input_line.text.strip_edges()
+
+	if command != "doctor" and audio_path.is_empty():
 		_append_native_log("先填音频文件路径。")
 		return
 
-	var output_dir: String = _native_output_dir_line.text.strip_edges()
-	if output_dir.is_empty():
-		output_dir = ProjectSettings.globalize_path("user://native_jobs")
-		_native_output_dir_line.text = output_dir
+	var output_root: String = _native_output_dir_line.text.strip_edges()
+	if output_root.is_empty():
+		output_root = _native_runner.default_output_root()
+		_native_output_dir_line.text = output_root
 
 	var executable_path: String = _native_exe_line.text.strip_edges()
-	var result: Dictionary = {}
-	if command == "separate":
-		result = _native_runner.separate(audio_path, output_dir, "", executable_path)
-	else:
-		result = _native_runner.transcribe(audio_path, output_dir, "", executable_path)
+	_settings_store.set_last_audio_input(audio_path)
+	_settings_store.set_native_output_root(output_root)
+	_settings_store.set_native_executable(executable_path)
 
-	_append_native_log("[%s] exit=%s\n%s" % [
+	var result: Dictionary = _task_service.start_command(
 		command,
-		str(result.get("exit_code", -1)),
-		str(result.get("output", result.get("error", "")))
-	])
+		audio_path,
+		output_root,
+		"",
+		executable_path
+	)
+	if not bool(result.get("ok", false)):
+		_set_task_status("启动失败：%s" % str(result.get("error", "")))
+		return
+
+	_active_task_id = str(result.get("task_id", ""))
+	_task_progress_bar.value = 0.0
+	_set_task_status("任务已启动：%s" % command)
+	_append_native_log("[%s] output=%s" % [command, str(result.get("output_dir", ""))])
+
+
+## 从某个 stem 继续跑转谱
+func _run_transcribe_for_stem(audio_path: String) -> void:
+	_audio_input_line.text = audio_path
+	_run_native_command("transcribe", audio_path)
+
+
+# ============================================================
+# 任务结果
+# ============================================================
+
+## 导入最近一次结果里的合并 MIDI
+func _apply_result_merged_midi() -> void:
+	var merged_midi_path: String = _get_merged_midi_path(_last_result_manifest)
+	if merged_midi_path.is_empty():
+		_set_status("结果里没有合并 MIDI。")
+		return
+	if _load_song_from_path(merged_midi_path):
+		_apply_manifest_route_hints(_last_result_manifest)
+		_set_status("已导入结果里的合并 MIDI。")
+
+
+## 导入结果并直接开始试听
+func _preview_result_merged_midi() -> void:
+	var merged_midi_path: String = _get_merged_midi_path(_last_result_manifest)
+	if merged_midi_path.is_empty():
+		_set_status("结果里没有合并 MIDI。")
+		return
+	if _load_song_from_path(merged_midi_path):
+		_apply_manifest_route_hints(_last_result_manifest)
+		_play_song()
+
+
+## 试听某个分离 stem
+func _preview_stem_audio(path: String) -> void:
+	if not FileAccess.file_exists(path):
+		_set_status("stem 音频不存在：%s" % path)
+		return
+	if path.get_extension().to_lower() != "wav":
+		_set_status("首版试听先只支持 WAV。")
+		return
+
+	var stream: AudioStreamWAV = AudioStreamWAV.load_from_file(path)
+	if stream == null:
+		_set_status("stem 音频载入失败。")
+		return
+
+	_preview_player.stop()
+	_preview_player.stream = stream
+	_preview_player.play()
+	_set_status("开始试听 stem：%s" % path.get_file())
+
+
+## 导入某条结果 MIDI
+func _import_result_track_midi(path: String, instrument_hint: String) -> void:
+	if _load_song_from_path(path):
+		for route_index: int in range(_track_routes.size()):
+			_track_routes[route_index]["instrument_key"] = _resolve_instrument_key_from_hint(instrument_hint)
+		_rebuild_track_rows()
+		_sync_transport_routes()
+		_persist_current_routes()
+		_set_status("已导入结果轨 MIDI。")
+
+
+## 重建结果列表
+func _rebuild_result_rows() -> void:
+	for child: Node in _result_list.get_children():
+		child.queue_free()
+
+	var merged_midi_path: String = _get_merged_midi_path(_last_result_manifest)
+	_result_apply_button.disabled = merged_midi_path.is_empty()
+	_result_preview_button.disabled = merged_midi_path.is_empty()
+
+	if _last_result_manifest.is_empty():
+		_result_summary_label.text = "还没有任务结果"
+		return
+
+	_result_summary_label.text = "命令：%s | 状态：%s | stem：%d | MIDI 轨：%d" % [
+		str(_last_result_manifest.get("command", "")),
+		str(_last_result_manifest.get("status", "")),
+		_last_result_stems.size(),
+		_last_result_tracks.size()
+	]
+
+	if not _last_result_stems.is_empty():
+		var stem_title: Label = Label.new()
+		stem_title.text = "Stem 列表"
+		_result_list.add_child(stem_title)
+		for stem_info: Dictionary in _last_result_stems:
+			_result_list.add_child(_build_stem_row(stem_info))
+
+	if not _last_result_tracks.is_empty():
+		var track_title: Label = Label.new()
+		track_title.text = "MIDI 轨列表"
+		_result_list.add_child(track_title)
+		for track_info: Dictionary in _last_result_tracks:
+			_result_list.add_child(_build_result_track_row(track_info))
+
+
+## 构建 stem 行
+func _build_stem_row(stem_info: Dictionary) -> PanelContainer:
+	var panel: PanelContainer = PanelContainer.new()
+	var row: HBoxContainer = HBoxContainer.new()
+	row.add_theme_constant_override("separation", 8)
+	panel.add_child(row)
+
+	var name_label: Label = Label.new()
+	name_label.custom_minimum_size = Vector2(120, 0)
+	name_label.text = "%s | %s Hz | %s ch" % [
+		str(stem_info.get("name", "stem")),
+		str(stem_info.get("sample_rate", "")),
+		str(stem_info.get("channels", ""))
+	]
+	row.add_child(name_label)
+
+	var path: String = str(stem_info.get("audio_path", ""))
+	row.add_child(_make_button("试听", Callable(self, "_preview_stem_audio").bind(path)))
+	row.add_child(_make_button("转谱这个 stem", Callable(self, "_run_transcribe_for_stem").bind(path)))
+	return panel
+
+
+## 构建结果 MIDI 行
+func _build_result_track_row(track_info: Dictionary) -> PanelContainer:
+	var panel: PanelContainer = PanelContainer.new()
+	var row: HBoxContainer = HBoxContainer.new()
+	row.add_theme_constant_override("separation", 8)
+	panel.add_child(row)
+
+	var name_label: Label = Label.new()
+	name_label.custom_minimum_size = Vector2(220, 0)
+	name_label.text = "%s | hint=%s | note=%s" % [
+		str(track_info.get("stem_name", "track")),
+		str(track_info.get("instrument_hint", "")),
+		str(track_info.get("note_count", 0))
+	]
+	row.add_child(name_label)
+
+	var midi_path: String = str(track_info.get("midi_path", ""))
+	var hint: String = str(track_info.get("instrument_hint", "piano"))
+	row.add_child(_make_button("导入 MIDI", Callable(self, "_import_result_track_midi").bind(midi_path, hint)))
+	return panel
+
+
+## 把结果里的乐器提示写回当前路由
+func _apply_manifest_route_hints(manifest: Dictionary) -> void:
+	var result_tracks: Array[Dictionary] = _collect_manifest_tracks(manifest)
+	if _current_song == null or result_tracks.is_empty():
+		return
+
+	for track_index: int in range(min(_track_routes.size(), result_tracks.size())):
+		var track_info: Dictionary = result_tracks[track_index]
+		var instrument_hint: String = str(track_info.get("instrument_hint", track_info.get("stem_name", "")))
+		_track_routes[track_index]["instrument_key"] = _resolve_instrument_key_from_hint(instrument_hint)
+
+	_rebuild_track_rows()
+	_sync_transport_routes()
+	_persist_current_routes()
 
 
 # ============================================================
 # 信息刷新
 # ============================================================
 
-## 连接 transport 信号
+## 绑定 transport 信号
 func _bind_transport() -> void:
 	_transport.playhead_changed.connect(_on_playhead_changed)
 	_transport.playback_finished.connect(_on_playback_finished)
 
 
-## 刷新按钮可用态
+## 绑定任务服务信号
+func _bind_task_service() -> void:
+	_task_service.task_started.connect(_on_task_started)
+	_task_service.task_progress.connect(_on_task_progress)
+	_task_service.task_finished.connect(_on_task_finished)
+	_task_service.task_failed.connect(_on_task_failed)
+
+
+## 刷新按钮状态
 func _refresh_transport_buttons() -> void:
 	var has_song: bool = _current_song != null
+	var has_library: bool = _current_library != null
 	_play_button.disabled = not has_song
 	_pause_button.disabled = not has_song or not _transport.is_playing
 	_stop_button.disabled = not has_song
-	_export_wav_button.disabled = not has_song
+	_export_wav_button.disabled = not has_song or not has_library
 	_position_slider.editable = has_song
 	_position_slider.max_value = _current_song.total_seconds if has_song else 1.0
 	if not has_song:
 		_update_time_label(0.0)
 
 
-## 刷新曲目信息文本
+## 刷新曲目信息
 func _refresh_song_info() -> void:
 	if _current_song == null:
 		_song_info_text.text = ""
@@ -780,6 +1164,9 @@ func _refresh_song_info() -> void:
 
 	var lines: PackedStringArray = PackedStringArray()
 	lines.append("文件：%s" % _current_song.source_path)
+	lines.append("后端：%s" % _midi_loader.get_backend_label())
+	if not _midi_loader.last_fallback_reason.is_empty():
+		lines.append("回退：%s" % _midi_loader.last_fallback_reason)
 	lines.append("格式：%d" % _current_song.format_type)
 	lines.append("轨道数：%d" % _current_song.tracks.size())
 	lines.append("TPQ：%d" % _current_song.ticks_per_quarter)
@@ -799,17 +1186,30 @@ func _refresh_song_info() -> void:
 	_update_time_label(_transport.playhead_seconds)
 
 
+## 刷新 MIDI 后端标签
+func _update_backend_label() -> void:
+	var text: String = "MIDI 后端：%s" % _midi_loader.get_backend_label()
+	if _midi_loader.has_plugin_candidate():
+		text += " | 已检测到插件目录"
+	_backend_label.text = text
+
+
 ## 更新状态栏
 func _set_status(message: String) -> void:
 	_status_label.text = "状态：%s" % message
 
 
-## 追加实验接口日志
+## 更新任务状态栏
+func _set_task_status(message: String) -> void:
+	_task_status_label.text = "任务状态：%s" % message
+
+
+## 追加原生日志
 func _append_native_log(message: String) -> void:
 	if _native_log_text.text.is_empty():
 		_native_log_text.text = message
 	else:
-		_native_log_text.text += "\n\n" + message
+		_native_log_text.text += "\n" + message
 	_native_log_text.scroll_vertical = _native_log_text.get_line_count()
 
 
@@ -823,11 +1223,104 @@ func _update_time_label(current_seconds: float) -> void:
 
 
 # ============================================================
-# 规则与辅助
+# 任务回调
 # ============================================================
 
-## 根据节目号和鼓轨信息推一个默认乐器
+## 任务启动回调
+func _on_task_started(task_id: String, task_info: Dictionary) -> void:
+	_active_task_id = task_id
+	_task_progress_bar.value = 0.0
+	_set_task_status("运行中：%s" % str(task_info.get("command", "")))
+	_append_native_log("[start] %s" % JSON.stringify(task_info))
+
+
+## 任务进度回调
+func _on_task_progress(task_id: String, payload: Dictionary) -> void:
+	if task_id != _active_task_id:
+		return
+
+	if payload.has("progress"):
+		_task_progress_bar.value = clamp(float(payload.get("progress", 0.0)) * 100.0, 0.0, 100.0)
+
+	var stage: String = str(payload.get("stage", payload.get("type", "")))
+	var message: String = str(payload.get("message", payload.get("detail", "")))
+	if not stage.is_empty() or not message.is_empty():
+		var status_text: String = ("%s %s" % [stage, message]).strip_edges()
+		_set_task_status(status_text)
+		_append_native_log("[progress] %s" % JSON.stringify(payload))
+
+
+## 任务完成回调
+func _on_task_finished(task_id: String, manifest: Dictionary) -> void:
+	if task_id != _active_task_id:
+		return
+
+	_active_task_id = ""
+	_task_progress_bar.value = 100.0
+	_set_task_status("已完成")
+	_last_result_manifest = manifest
+	_last_result_stems = _collect_manifest_stems(manifest)
+	_last_result_tracks = _collect_manifest_tracks(manifest)
+	_rebuild_result_rows()
+	_append_native_log("[finish] %s" % JSON.stringify(manifest))
+
+	var merged_midi_path: String = _get_merged_midi_path(manifest)
+	if not merged_midi_path.is_empty() and FileAccess.file_exists(merged_midi_path):
+		if _load_song_from_path(merged_midi_path):
+			_apply_manifest_route_hints(manifest)
+			_set_status("任务完成，已自动导入合并 MIDI。")
+			return
+	_set_status("任务完成。")
+
+
+## 任务失败回调
+func _on_task_failed(task_id: String, message: String, manifest: Dictionary) -> void:
+	if task_id != _active_task_id:
+		return
+
+	_active_task_id = ""
+	_set_task_status("失败：%s" % message)
+	_last_result_manifest = manifest
+	_last_result_stems = _collect_manifest_stems(manifest)
+	_last_result_tracks = _collect_manifest_tracks(manifest)
+	_rebuild_result_rows()
+	_append_native_log("[fail] %s" % message)
+	if not manifest.is_empty():
+		_append_native_log("[manifest] %s" % JSON.stringify(manifest))
+	_set_status("原生任务失败：%s" % message)
+
+
+# ============================================================
+# 规则和辅助
+# ============================================================
+
+## 当前可选乐器列表，优先放采样库，再补默认兜底
+func _get_instrument_options() -> Array[Dictionary]:
+	var options: Array[Dictionary] = []
+	var seen: Dictionary = {}
+	if _current_library != null:
+		for option: Dictionary in _current_library.build_instrument_options():
+			var key: String = str(option.get("key", ""))
+			if key.is_empty() or seen.has(key):
+				continue
+			seen[key] = true
+			options.append(option)
+	for option: Dictionary in DEFAULT_INSTRUMENT_OPTIONS:
+		var key: String = str(option.get("key", ""))
+		if seen.has(key):
+			continue
+		seen[key] = true
+		options.append(option)
+	return options
+
+
+## 根据轨道名、鼓轨标记和程序号推默认乐器
 func _infer_instrument_key(track: MidiTrackData) -> String:
+	var track_name: String = track.name.to_lower()
+	for hint: String in STEM_HINT_TO_INSTRUMENT.keys():
+		if track_name.contains(hint):
+			return str(STEM_HINT_TO_INSTRUMENT[hint])
+
 	if track.is_drum_track:
 		return "drums"
 
@@ -843,7 +1336,104 @@ func _infer_instrument_key(track: MidiTrackData) -> String:
 	return "piano"
 
 
-## 生成可读但稳的总线名
+## 把各种 hint 压到当前采样库能接的乐器键上
+func _resolve_instrument_key_from_hint(hint: String) -> String:
+	var lowered_hint: String = hint.to_lower().strip_edges()
+	if lowered_hint.is_empty():
+		lowered_hint = "piano"
+
+	var candidate_keys: Array[String] = []
+	if STEM_HINT_TO_INSTRUMENT.has(lowered_hint):
+		candidate_keys.append(str(STEM_HINT_TO_INSTRUMENT[lowered_hint]))
+	candidate_keys.append(lowered_hint)
+
+	match lowered_hint:
+		"voice", "vocal", "vocals":
+			candidate_keys.append("lead")
+			candidate_keys.append("piano")
+		"other":
+			candidate_keys.append("piano")
+			candidate_keys.append("keys")
+			candidate_keys.append("guitar")
+		"keyboard", "keys", "organ", "synth":
+			candidate_keys.append("keys")
+			candidate_keys.append("piano")
+			candidate_keys.append("lead")
+		"guitar":
+			candidate_keys.append("guitar")
+			candidate_keys.append("keys")
+			candidate_keys.append("piano")
+		"bass":
+			candidate_keys.append("bass")
+			candidate_keys.append("piano")
+		"drum", "drums", "percussion":
+			candidate_keys.append("drums")
+
+	for default_option: Dictionary in DEFAULT_INSTRUMENT_OPTIONS:
+		candidate_keys.append(str(default_option.get("key", "")))
+
+	var unique_candidates: Dictionary = {}
+	for candidate: String in candidate_keys:
+		if candidate.is_empty() or unique_candidates.has(candidate):
+			continue
+		unique_candidates[candidate] = true
+		if _current_library == null:
+			return candidate
+		if _current_library.has_instrument(candidate):
+			return candidate
+
+	return "piano"
+
+
+## 从 manifest 里抽 stem 数组
+func _collect_manifest_stems(manifest: Dictionary) -> Array[Dictionary]:
+	var stems: Array[Dictionary] = []
+	var raw_stems: Variant = manifest.get("stems", [])
+	if typeof(raw_stems) == TYPE_ARRAY:
+		for stem: Variant in raw_stems:
+			if typeof(stem) == TYPE_DICTIONARY:
+				stems.append((stem as Dictionary).duplicate(true))
+
+	if stems.is_empty() and manifest.has("separation"):
+		var separation_block: Dictionary = manifest.get("separation", {})
+		raw_stems = separation_block.get("stems", [])
+		if typeof(raw_stems) == TYPE_ARRAY:
+			for stem: Variant in raw_stems:
+				if typeof(stem) == TYPE_DICTIONARY:
+					stems.append((stem as Dictionary).duplicate(true))
+	return stems
+
+
+## 从 manifest 里抽转谱轨数组
+func _collect_manifest_tracks(manifest: Dictionary) -> Array[Dictionary]:
+	var tracks: Array[Dictionary] = []
+	var raw_tracks: Variant = manifest.get("tracks", [])
+	if typeof(raw_tracks) == TYPE_ARRAY:
+		for track: Variant in raw_tracks:
+			if typeof(track) == TYPE_DICTIONARY:
+				tracks.append((track as Dictionary).duplicate(true))
+
+	if tracks.is_empty() and manifest.has("transcription"):
+		var transcription_block: Dictionary = manifest.get("transcription", {})
+		raw_tracks = transcription_block.get("tracks", [])
+		if typeof(raw_tracks) == TYPE_ARRAY:
+			for track: Variant in raw_tracks:
+				if typeof(track) == TYPE_DICTIONARY:
+					tracks.append((track as Dictionary).duplicate(true))
+	return tracks
+
+
+## 取合并 MIDI 路径
+func _get_merged_midi_path(manifest: Dictionary) -> String:
+	var merged_path: String = str(manifest.get("merged_midi_path", ""))
+	if not merged_path.is_empty():
+		return merged_path
+	if manifest.has("transcription"):
+		return str((manifest.get("transcription", {}) as Dictionary).get("merged_midi_path", ""))
+	return ""
+
+
+## 生成可读但稳定的总线名
 func _sanitize_name(value: String) -> String:
 	var out: String = ""
 	for index: int in range(value.length()):
