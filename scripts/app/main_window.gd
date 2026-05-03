@@ -50,6 +50,9 @@ var _midi_loader: MidiLoader = MidiLoader.new()
 ## 采样库导入器
 var _library_importer: SampleLibraryImporter = SampleLibraryImporter.new()
 
+## 结果清单服务，专门整理原生任务回来的 manifest
+var _result_manifest_service: ResultManifestService = ResultManifestService.new()
+
 ## 播放时钟与调度器
 var _transport: MidiTransport = MidiTransport.new()
 
@@ -91,8 +94,17 @@ var _last_result_stems: Array[Dictionary] = []
 ## 最近一次任务结果里的 MIDI 轨列表
 var _last_result_tracks: Array[Dictionary] = []
 
+## 最近一次结果对应的 manifest 路径
+var _last_result_manifest_path: String = ""
+
 ## 当前正在跑的任务 ID
 var _active_task_id: String = ""
+
+## 当前正在跑的任务输出目录
+var _active_task_output_dir: String = ""
+
+## 最近一次结果输出目录
+var _last_result_output_dir: String = ""
 
 ## 避免时间轴滑块同步时反复 seek
 var _syncing_position_slider: bool = false
@@ -129,6 +141,8 @@ var _track_list: VBoxContainer
 var _audio_input_line: LineEdit
 var _native_output_dir_line: LineEdit
 var _native_exe_line: LineEdit
+var _native_config_line: LineEdit
+var _config_preset_row: HBoxContainer
 var _task_status_label: Label
 var _task_progress_bar: ProgressBar
 var _native_log_text: TextEdit
@@ -137,6 +151,9 @@ var _native_log_text: TextEdit
 var _result_summary_label: Label
 var _result_apply_button: Button
 var _result_preview_button: Button
+var _result_open_dir_button: Button
+var _result_open_manifest_button: Button
+var _result_load_button: Button
 var _result_list: VBoxContainer
 
 ## 文件对话框
@@ -146,6 +163,8 @@ var _export_dialog: FileDialog
 var _audio_dialog: FileDialog
 var _output_dir_dialog: FileDialog
 var _exe_dialog: FileDialog
+var _config_dialog: FileDialog
+var _result_manifest_dialog: FileDialog
 
 
 # ============================================================
@@ -197,7 +216,13 @@ func _restore_saved_state() -> void:
 	if _native_exe_line.text.is_empty():
 		_native_exe_line.text = _native_runner.resolve_executable_path()
 
+	_native_config_line.text = _settings_store.get_native_config_path()
+	if _native_config_line.text.is_empty():
+		var default_config_path: String = _native_runner.default_config_dir().path_join("pipeline_default.json")
+		if FileAccess.file_exists(default_config_path):
+			_native_config_line.text = default_config_path
 	_audio_input_line.text = _settings_store.get_last_audio_input()
+	_last_result_output_dir = _settings_store.get_last_result_dir()
 
 	var library_path: String = _settings_store.get_recent_library()
 	var library_loaded: bool = false
@@ -211,6 +236,18 @@ func _restore_saved_state() -> void:
 		_load_song_from_path(midi_path)
 
 	_update_backend_label()
+	_restore_last_result_manifest()
+
+
+## 如果上次任务目录里还有 manifest，就直接挂回结果面板，回来接着看
+func _restore_last_result_manifest() -> void:
+	if _last_result_output_dir.is_empty():
+		return
+
+	var manifest: Dictionary = _native_runner.read_manifest(_last_result_output_dir)
+	if manifest.is_empty():
+		return
+	_apply_result_manifest(manifest, _last_result_output_dir, _native_runner.resolve_manifest_path(_last_result_output_dir))
 
 
 # ============================================================
@@ -411,10 +448,14 @@ func _build_right_panel() -> PanelContainer:
 	_audio_input_line.placeholder_text = "输入音频路径"
 	_native_output_dir_line = _make_line_edit(_native_runner.default_output_root())
 	_native_exe_line = _make_line_edit(_native_runner.resolve_executable_path())
+	_native_config_line = _make_line_edit("")
+	_native_config_line.placeholder_text = "可选配置文件路径"
 
 	box.add_child(_labeled_field("音频文件", _audio_input_line, "选择音频", Callable(self, "_open_audio_dialog")))
 	box.add_child(_labeled_field("输出目录", _native_output_dir_line, "选择目录", Callable(self, "_open_output_dir_dialog")))
 	box.add_child(_labeled_field("辅助命令", _native_exe_line, "选择 EXE", Callable(self, "_open_exe_dialog")))
+	box.add_child(_labeled_field("任务配置", _native_config_line, "选择配置", Callable(self, "_open_config_dialog")))
+	box.add_child(_build_config_preset_box())
 
 	var command_row: HBoxContainer = HBoxContainer.new()
 	command_row.add_theme_constant_override("separation", 10)
@@ -450,10 +491,16 @@ func _build_right_panel() -> PanelContainer:
 
 	var result_action_row: HBoxContainer = HBoxContainer.new()
 	result_action_row.add_theme_constant_override("separation", 10)
+	_result_load_button = _make_button("载入结果", Callable(self, "_open_result_manifest_dialog"))
 	_result_apply_button = _make_button("导入合并 MIDI", Callable(self, "_apply_result_merged_midi"))
 	_result_preview_button = _make_button("试听总混", Callable(self, "_preview_result_merged_midi"))
+	_result_open_dir_button = _make_button("打开结果目录", Callable(self, "_open_last_result_dir"))
+	_result_open_manifest_button = _make_button("打开 manifest", Callable(self, "_open_last_result_manifest"))
+	result_action_row.add_child(_result_load_button)
 	result_action_row.add_child(_result_apply_button)
 	result_action_row.add_child(_result_preview_button)
+	result_action_row.add_child(_result_open_dir_button)
+	result_action_row.add_child(_result_open_manifest_button)
 	box.add_child(result_action_row)
 
 	var result_scroll: ScrollContainer = ScrollContainer.new()
@@ -466,6 +513,23 @@ func _build_right_panel() -> PanelContainer:
 	_result_list.add_theme_constant_override("separation", 8)
 	result_scroll.add_child(_result_list)
 	return panel
+
+
+## 配置预设按钮区，常用 JSON 放这里点一下就能切过去
+func _build_config_preset_box() -> VBoxContainer:
+	var box: VBoxContainer = VBoxContainer.new()
+	box.add_theme_constant_override("separation", 6)
+
+	var label: Label = Label.new()
+	label.text = "配置预设"
+	box.add_child(label)
+
+	_config_preset_row = HBoxContainer.new()
+	_config_preset_row.add_theme_constant_override("separation", 8)
+	box.add_child(_config_preset_row)
+
+	_rebuild_config_preset_buttons()
+	return box
 
 
 ## 文件对话框
@@ -531,6 +595,25 @@ func _build_dialogs() -> void:
 	)
 	add_child(_exe_dialog)
 
+	_config_dialog = FileDialog.new()
+	_config_dialog.access = FileDialog.ACCESS_FILESYSTEM
+	_config_dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILE
+	_config_dialog.title = "选择任务配置文件"
+	_config_dialog.filters = PackedStringArray(["*.json ; JSON 文件"])
+	_config_dialog.file_selected.connect(func(path: String) -> void:
+		_native_config_line.text = path
+		_settings_store.set_native_config_path(path)
+	)
+	add_child(_config_dialog)
+
+	_result_manifest_dialog = FileDialog.new()
+	_result_manifest_dialog.access = FileDialog.ACCESS_FILESYSTEM
+	_result_manifest_dialog.file_mode = FileDialog.FILE_MODE_OPEN_FILE
+	_result_manifest_dialog.title = "选择结果 manifest"
+	_result_manifest_dialog.filters = PackedStringArray(["manifest.json ; 任务结果", "*.json ; JSON 文件"])
+	_result_manifest_dialog.file_selected.connect(_on_result_manifest_selected)
+	add_child(_result_manifest_dialog)
+
 
 # ============================================================
 # 文件操作
@@ -571,6 +654,68 @@ func _open_output_dir_dialog() -> void:
 ## 打开原生命令选择器
 func _open_exe_dialog() -> void:
 	_exe_dialog.popup_centered_ratio(0.8)
+
+
+## 打开配置文件选择器
+func _open_config_dialog() -> void:
+	var config_path: String = _native_config_line.text.strip_edges()
+	if not config_path.is_empty() and FileAccess.file_exists(config_path):
+		_config_dialog.current_dir = config_path.get_base_dir()
+	else:
+		var config_dir: String = _native_runner.default_config_dir()
+		if DirAccess.dir_exists_absolute(config_dir):
+			_config_dialog.current_dir = config_dir
+	_config_dialog.popup_centered_ratio(0.8)
+
+
+## 刷新配置预设按钮，让新加进目录的 JSON 也能立刻点到
+func _rebuild_config_preset_buttons() -> void:
+	if _config_preset_row == null:
+		return
+
+	for child: Node in _config_preset_row.get_children():
+		child.queue_free()
+
+	var config_items: Array[Dictionary] = _native_runner.list_default_configs()
+	if config_items.is_empty():
+		var empty_label: Label = Label.new()
+		empty_label.text = "没有预设"
+		_config_preset_row.add_child(empty_label)
+		return
+
+	for config_info: Dictionary in config_items:
+		var config_path: String = str(config_info.get("path", ""))
+		var config_label: String = str(config_info.get("label", config_path.get_file().get_basename()))
+		_config_preset_row.add_child(
+			_make_button(config_label, Callable(self, "_apply_config_preset").bind(config_path))
+		)
+	_config_preset_row.add_child(_make_button("清空", Callable(self, "_clear_config_preset")))
+
+
+## 直接套用一个预设配置文件
+func _apply_config_preset(path: String) -> void:
+	_native_config_line.text = path
+	_settings_store.set_native_config_path(path)
+
+
+## 把任务配置清空，回到命令默认值
+func _clear_config_preset() -> void:
+	_native_config_line.text = ""
+	_settings_store.set_native_config_path("")
+
+
+## 打开结果 manifest 选择器，方便把历史任务结果重新挂回界面
+func _open_result_manifest_dialog() -> void:
+	if not _last_result_output_dir.is_empty() and DirAccess.dir_exists_absolute(_last_result_output_dir):
+		_result_manifest_dialog.current_dir = _last_result_output_dir
+	else:
+		var output_root: String = _native_output_dir_line.text.strip_edges()
+		if output_root.is_empty():
+			output_root = _native_runner.default_output_root()
+		if DirAccess.dir_exists_absolute(output_root):
+			_result_manifest_dialog.current_dir = output_root
+	_result_manifest_dialog.current_file = "manifest.json"
+	_result_manifest_dialog.popup_centered_ratio(0.8)
 
 
 ## MIDI 文件选中后加载
@@ -909,6 +1054,11 @@ func _export_current_song(output_path: String) -> void:
 	_refresh_transport_buttons()
 
 
+## 手动挑一个 manifest，把历史结果重新读进结果面板
+func _on_result_manifest_selected(path: String) -> void:
+	_load_result_manifest_from_path(path)
+
+
 ## 跑 doctor
 func _run_doctor() -> void:
 	_run_native_command("doctor")
@@ -945,15 +1095,18 @@ func _run_native_command(command: String, audio_override: String = "") -> void:
 		_native_output_dir_line.text = output_root
 
 	var executable_path: String = _native_exe_line.text.strip_edges()
-	_settings_store.set_last_audio_input(audio_path)
+	var config_path: String = _native_config_line.text.strip_edges()
+	if not audio_path.is_empty():
+		_settings_store.set_last_audio_input(audio_path)
 	_settings_store.set_native_output_root(output_root)
 	_settings_store.set_native_executable(executable_path)
+	_settings_store.set_native_config_path(config_path)
 
 	var result: Dictionary = _task_service.start_command(
 		command,
 		audio_path,
 		output_root,
-		"",
+		config_path,
 		executable_path
 	)
 	if not bool(result.get("ok", false)):
@@ -961,9 +1114,14 @@ func _run_native_command(command: String, audio_override: String = "") -> void:
 		return
 
 	_active_task_id = str(result.get("task_id", ""))
+	_active_task_output_dir = str(result.get("output_dir", ""))
 	_task_progress_bar.value = 0.0
 	_set_task_status("任务已启动：%s" % command)
-	_append_native_log("[%s] output=%s" % [command, str(result.get("output_dir", ""))])
+	_append_native_log("[%s] output=%s config=%s" % [
+		command,
+		_active_task_output_dir,
+		config_path if not config_path.is_empty() else "(none)"
+	])
 
 
 ## 从某个 stem 继续跑转谱
@@ -975,6 +1133,43 @@ func _run_transcribe_for_stem(audio_path: String) -> void:
 # ============================================================
 # 任务结果
 # ============================================================
+
+## 读一个现成的 manifest 文件，用来恢复历史任务结果
+func _load_result_manifest_from_path(path: String) -> void:
+	var manifest: Dictionary = _native_runner.read_manifest_file(path)
+	if manifest.is_empty():
+		_set_status("结果 manifest 读取失败。")
+		return
+	_apply_result_manifest(manifest, path.get_base_dir(), path)
+	_set_status("已载入历史任务结果。")
+
+
+## 统一写入当前结果状态；任务完成、任务失败和手动回读都走这一条
+func _apply_result_manifest(
+	manifest: Dictionary,
+	fallback_output_dir: String = "",
+	manifest_source_path: String = ""
+) -> void:
+	_last_result_manifest = manifest.duplicate(true)
+	_last_result_output_dir = _resolve_result_output_dir(_last_result_manifest, fallback_output_dir)
+	_last_result_manifest_path = manifest_source_path.strip_edges()
+	if _last_result_manifest_path.is_empty() and not _last_result_output_dir.is_empty():
+		_last_result_manifest_path = _native_runner.resolve_manifest_path(_last_result_output_dir)
+	_settings_store.set_last_result_dir(_last_result_output_dir)
+	_last_result_stems = _collect_manifest_stems(_last_result_manifest)
+	_last_result_tracks = _collect_manifest_tracks(_last_result_manifest)
+
+	var input_audio_path: String = str(_last_result_manifest.get("input_audio", ""))
+	if not input_audio_path.is_empty():
+		_audio_input_line.text = input_audio_path
+		_settings_store.set_last_audio_input(input_audio_path)
+
+	var config_path: String = str(_last_result_manifest.get("config_path", ""))
+	if not config_path.is_empty():
+		_native_config_line.text = config_path
+		_settings_store.set_native_config_path(config_path)
+	_rebuild_result_rows()
+
 
 ## 导入最近一次结果里的合并 MIDI
 func _apply_result_merged_midi() -> void:
@@ -996,6 +1191,32 @@ func _preview_result_merged_midi() -> void:
 	if _load_song_from_path(merged_midi_path):
 		_apply_manifest_route_hints(_last_result_manifest)
 		_play_song()
+
+
+## 打开最近一次结果目录
+func _open_last_result_dir() -> void:
+	if _last_result_output_dir.is_empty():
+		_set_status("还没有结果目录。")
+		return
+	_open_path_in_shell(_last_result_output_dir, "结果目录")
+
+
+## 打开最近一次结果对应的 manifest 文件
+func _open_last_result_manifest() -> void:
+	if _last_result_manifest_path.is_empty():
+		_set_status("还没有 manifest。")
+		return
+	_open_path_in_shell(_last_result_manifest_path, "manifest")
+
+
+## 打开某个结果文件或目录
+func _open_path_in_shell(path: String, label: String = "路径") -> void:
+	if path.is_empty():
+		_set_status("%s 为空。" % label)
+		return
+	var open_error: Error = _native_runner.open_in_shell(path)
+	if open_error != OK:
+		_set_status("%s 打开失败。" % label)
 
 
 ## 试听某个分离 stem
@@ -1037,17 +1258,28 @@ func _rebuild_result_rows() -> void:
 	var merged_midi_path: String = _get_merged_midi_path(_last_result_manifest)
 	_result_apply_button.disabled = merged_midi_path.is_empty()
 	_result_preview_button.disabled = merged_midi_path.is_empty()
+	_result_open_dir_button.disabled = _last_result_output_dir.is_empty()
+	_result_open_manifest_button.disabled = _last_result_manifest_path.is_empty()
 
 	if _last_result_manifest.is_empty():
+		_result_open_manifest_button.disabled = true
 		_result_summary_label.text = "还没有任务结果"
 		return
 
-	_result_summary_label.text = "命令：%s | 状态：%s | stem：%d | MIDI 轨：%d" % [
-		str(_last_result_manifest.get("command", "")),
-		str(_last_result_manifest.get("status", "")),
-		_last_result_stems.size(),
-		_last_result_tracks.size()
-	]
+	_result_summary_label.text = _result_manifest_service.build_summary(
+		_last_result_manifest,
+		_last_result_output_dir,
+		_last_result_stems,
+		_last_result_tracks
+	)
+
+	var doctor_rows: Array[Dictionary] = _result_manifest_service.collect_doctor_rows(_last_result_manifest)
+	if not doctor_rows.is_empty():
+		var doctor_title: Label = Label.new()
+		doctor_title.text = "诊断结果"
+		_result_list.add_child(doctor_title)
+		for doctor_info: Dictionary in doctor_rows:
+			_result_list.add_child(_build_doctor_row(doctor_info))
 
 	if not _last_result_stems.is_empty():
 		var stem_title: Label = Label.new()
@@ -1083,6 +1315,7 @@ func _build_stem_row(stem_info: Dictionary) -> PanelContainer:
 	var path: String = str(stem_info.get("audio_path", ""))
 	row.add_child(_make_button("试听", Callable(self, "_preview_stem_audio").bind(path)))
 	row.add_child(_make_button("转谱这个 stem", Callable(self, "_run_transcribe_for_stem").bind(path)))
+	row.add_child(_make_button("打开文件", Callable(self, "_open_path_in_shell").bind(path, "stem 文件")))
 	return panel
 
 
@@ -1103,8 +1336,33 @@ func _build_result_track_row(track_info: Dictionary) -> PanelContainer:
 	row.add_child(name_label)
 
 	var midi_path: String = str(track_info.get("midi_path", ""))
+	var csv_path: String = str(track_info.get("csv_path", ""))
 	var hint: String = str(track_info.get("instrument_hint", "piano"))
 	row.add_child(_make_button("导入 MIDI", Callable(self, "_import_result_track_midi").bind(midi_path, hint)))
+	row.add_child(_make_button("打开 MIDI", Callable(self, "_open_path_in_shell").bind(midi_path, "MIDI 文件")))
+	if not csv_path.is_empty():
+		row.add_child(_make_button("打开 CSV", Callable(self, "_open_path_in_shell").bind(csv_path, "CSV 文件")))
+	return panel
+
+
+## 构建 doctor 行，方便直接看后端状态和模型落点
+func _build_doctor_row(doctor_info: Dictionary) -> PanelContainer:
+	var panel: PanelContainer = PanelContainer.new()
+	var row: HBoxContainer = HBoxContainer.new()
+	row.add_theme_constant_override("separation", 8)
+	panel.add_child(row)
+
+	var name_label: Label = Label.new()
+	name_label.custom_minimum_size = Vector2(120, 0)
+	name_label.text = "%s | %s" % [
+		str(doctor_info.get("label", "item")),
+		str(doctor_info.get("detail", ""))
+	]
+	row.add_child(name_label)
+
+	var path: String = str(doctor_info.get("path", ""))
+	if not path.is_empty():
+		row.add_child(_make_button("打开", Callable(self, "_open_path_in_shell").bind(path, "诊断路径")))
 	return panel
 
 
@@ -1229,6 +1487,7 @@ func _update_time_label(current_seconds: float) -> void:
 ## 任务启动回调
 func _on_task_started(task_id: String, task_info: Dictionary) -> void:
 	_active_task_id = task_id
+	_active_task_output_dir = str(task_info.get("output_dir", ""))
 	_task_progress_bar.value = 0.0
 	_set_task_status("运行中：%s" % str(task_info.get("command", "")))
 	_append_native_log("[start] %s" % JSON.stringify(task_info))
@@ -1256,12 +1515,11 @@ func _on_task_finished(task_id: String, manifest: Dictionary) -> void:
 		return
 
 	_active_task_id = ""
+	var fallback_output_dir: String = _active_task_output_dir
+	_active_task_output_dir = ""
 	_task_progress_bar.value = 100.0
 	_set_task_status("已完成")
-	_last_result_manifest = manifest
-	_last_result_stems = _collect_manifest_stems(manifest)
-	_last_result_tracks = _collect_manifest_tracks(manifest)
-	_rebuild_result_rows()
+	_apply_result_manifest(manifest, fallback_output_dir)
 	_append_native_log("[finish] %s" % JSON.stringify(manifest))
 
 	var merged_midi_path: String = _get_merged_midi_path(manifest)
@@ -1279,11 +1537,10 @@ func _on_task_failed(task_id: String, message: String, manifest: Dictionary) -> 
 		return
 
 	_active_task_id = ""
+	var fallback_output_dir: String = _active_task_output_dir
+	_active_task_output_dir = ""
 	_set_task_status("失败：%s" % message)
-	_last_result_manifest = manifest
-	_last_result_stems = _collect_manifest_stems(manifest)
-	_last_result_tracks = _collect_manifest_tracks(manifest)
-	_rebuild_result_rows()
+	_apply_result_manifest(manifest, fallback_output_dir)
 	_append_native_log("[fail] %s" % message)
 	if not manifest.is_empty():
 		_append_native_log("[manifest] %s" % JSON.stringify(manifest))
@@ -1387,50 +1644,22 @@ func _resolve_instrument_key_from_hint(hint: String) -> String:
 
 ## 从 manifest 里抽 stem 数组
 func _collect_manifest_stems(manifest: Dictionary) -> Array[Dictionary]:
-	var stems: Array[Dictionary] = []
-	var raw_stems: Variant = manifest.get("stems", [])
-	if typeof(raw_stems) == TYPE_ARRAY:
-		for stem: Variant in raw_stems:
-			if typeof(stem) == TYPE_DICTIONARY:
-				stems.append((stem as Dictionary).duplicate(true))
-
-	if stems.is_empty() and manifest.has("separation"):
-		var separation_block: Dictionary = manifest.get("separation", {})
-		raw_stems = separation_block.get("stems", [])
-		if typeof(raw_stems) == TYPE_ARRAY:
-			for stem: Variant in raw_stems:
-				if typeof(stem) == TYPE_DICTIONARY:
-					stems.append((stem as Dictionary).duplicate(true))
-	return stems
+	return _result_manifest_service.collect_stems(manifest)
 
 
 ## 从 manifest 里抽转谱轨数组
 func _collect_manifest_tracks(manifest: Dictionary) -> Array[Dictionary]:
-	var tracks: Array[Dictionary] = []
-	var raw_tracks: Variant = manifest.get("tracks", [])
-	if typeof(raw_tracks) == TYPE_ARRAY:
-		for track: Variant in raw_tracks:
-			if typeof(track) == TYPE_DICTIONARY:
-				tracks.append((track as Dictionary).duplicate(true))
+	return _result_manifest_service.collect_tracks(manifest)
 
-	if tracks.is_empty() and manifest.has("transcription"):
-		var transcription_block: Dictionary = manifest.get("transcription", {})
-		raw_tracks = transcription_block.get("tracks", [])
-		if typeof(raw_tracks) == TYPE_ARRAY:
-			for track: Variant in raw_tracks:
-				if typeof(track) == TYPE_DICTIONARY:
-					tracks.append((track as Dictionary).duplicate(true))
-	return tracks
+
+## 取结果输出目录，先读 manifest，没有时退回任务启动目录
+func _resolve_result_output_dir(manifest: Dictionary, fallback_output_dir: String = "") -> String:
+	return _result_manifest_service.resolve_output_dir(manifest, fallback_output_dir)
 
 
 ## 取合并 MIDI 路径
 func _get_merged_midi_path(manifest: Dictionary) -> String:
-	var merged_path: String = str(manifest.get("merged_midi_path", ""))
-	if not merged_path.is_empty():
-		return merged_path
-	if manifest.has("transcription"):
-		return str((manifest.get("transcription", {}) as Dictionary).get("merged_midi_path", ""))
-	return ""
+	return _result_manifest_service.get_merged_midi_path(manifest)
 
 
 ## 生成可读但稳定的总线名
