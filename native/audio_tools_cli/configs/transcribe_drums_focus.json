@@ -1,0 +1,16 @@
+{
+  "name": "transcribe_drums_focus",
+  "instrument_hint": "drums",
+  "drum_min_rms": 0.018,
+  "drum_min_flux": 0.012,
+  "notes": [
+    "Lower drum thresholds to catch denser hit points.",
+    "Add more drum-specific knobs here later."
+  ],
+  "tasks": {
+    "transcribe": {
+      "drum_mode": "heuristic_onset",
+      "instrument_hint": "drums"
+    }
+  }
+}
