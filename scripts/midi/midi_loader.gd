@@ -7,6 +7,7 @@ extends RefCounted
 
 const PRIMARY_PLUGIN_DIR: String = "res://addons/godot-midi"
 const SECONDARY_PLUGIN_DIR: String = "res://addons/godot_midi"
+const MIDI_RESOURCE_CLASS: String = "MidiResource"
 
 
 # ============================================================
@@ -78,13 +79,19 @@ func _has_plugin_candidate() -> bool:
 
 ## 尝试把插件资源转成项目自己的 `MidiSongData`
 func _load_with_plugin(path: String) -> MidiSongData:
-	if not ClassDB.class_exists("MidiResource"):
-		last_fallback_reason = "插件目录在，但 `MidiResource` 没注册"
+	var imported_resource: Resource = _try_load_imported_plugin_resource(path)
+	if imported_resource != null:
+		var imported_song: MidiSongData = _convert_plugin_resource(imported_resource, path)
+		if imported_song != null and imported_song.has_note_events():
+			return imported_song
+
+	if not ClassDB.class_exists(MIDI_RESOURCE_CLASS):
+		last_fallback_reason = "插件目录在，但 MidiResource 没注册"
 		return null
 
-	var midi_resource: Object = ClassDB.instantiate("MidiResource")
+	var midi_resource: Object = ClassDB.instantiate(MIDI_RESOURCE_CLASS)
 	if midi_resource == null:
-		last_fallback_reason = "插件 `MidiResource` 实例化失败"
+		last_fallback_reason = "插件 MidiResource 实例化失败"
 		return null
 
 	var load_error: Variant = null
@@ -93,7 +100,7 @@ func _load_with_plugin(path: String) -> MidiSongData:
 	elif midi_resource.has_method("load_midi"):
 		load_error = midi_resource.call("load_midi", path)
 	else:
-		last_fallback_reason = "插件资源没有 `load_file/load_midi`"
+		last_fallback_reason = "插件资源没有 load_file 或 load_midi"
 		return null
 
 	if int(load_error) != OK:
@@ -132,7 +139,7 @@ func _convert_plugin_resource(midi_resource: Object, source_path: String) -> Mid
 
 		var midi_track: MidiTrackData = MidiTrackData.new()
 		midi_track.index = track_index
-		midi_track.name = str(_pick_value(raw_track, ["name", "track_name"], "Track %02d" % [track_index + 1]))
+		midi_track.name = _extract_track_name(raw_track, track_index)
 		midi_track.program_hint = int(_pick_value(raw_track, ["program_hint", "program"], -1))
 
 		var raw_events: Variant = _pick_value(raw_track, ["events", "messages"])
@@ -211,6 +218,10 @@ func _convert_plugin_resource(midi_resource: Object, source_path: String) -> Mid
 		return null
 
 	if global_tempos.is_empty():
+		var resource_tempo: int = _coerce_tempo_us_per_quarter(_pick_value(midi_resource, ["tempo"], 0))
+		if resource_tempo > 0:
+			global_tempos.append({ "tick": 0, "tempo_us_per_quarter": resource_tempo })
+	if global_tempos.is_empty():
 		global_tempos.append({ "tick": 0, "tempo_us_per_quarter": 500000 })
 	else:
 		global_tempos.sort_custom(func(a: Dictionary, b: Dictionary) -> bool:
@@ -252,6 +263,25 @@ func _convert_plugin_resource(midi_resource: Object, source_path: String) -> Mid
 	return song
 
 
+## 先试着直接吃 Godot 导入后的 MidiResource
+func _try_load_imported_plugin_resource(path: String) -> Resource:
+	var resource_path: String = path
+	if not resource_path.begins_with("res://"):
+		resource_path = _try_convert_to_res_path(path)
+	if resource_path.is_empty():
+		return null
+
+	if ResourceLoader.exists(resource_path):
+		var loaded: Resource = load(resource_path)
+		if loaded != null and loaded.is_class(MIDI_RESOURCE_CLASS):
+			return loaded
+	if ResourceLoader.exists(resource_path + ".res"):
+		var imported_loaded: Resource = load(resource_path + ".res")
+		if imported_loaded != null and imported_loaded.is_class(MIDI_RESOURCE_CLASS):
+			return imported_loaded
+	return null
+
+
 # ============================================================
 # 内部辅助
 # ============================================================
@@ -270,6 +300,36 @@ func _pick_value(source: Variant, keys: Array[String], default_value: Variant = 
 	return default_value
 
 
+## 兼容插件轨道名可能写在 meta 事件里
+func _extract_track_name(raw_track: Variant, track_index: int) -> String:
+	var direct_name: String = str(_pick_value(raw_track, ["name", "track_name"], ""))
+	if not direct_name.is_empty():
+		return direct_name
+
+	var raw_events: Variant = _pick_value(raw_track, ["events", "messages"], [])
+	if typeof(raw_events) == TYPE_ARRAY:
+		for raw_event: Variant in raw_events:
+			var event_category: String = str(_pick_value(raw_event, ["type", "message_type"], "")).to_lower()
+			var subtype: String = str(_pick_value(raw_event, ["subtype"], "")).to_lower()
+			if not event_category.contains("meta") and not subtype.contains("track"):
+				continue
+			if subtype.contains("track") and subtype.contains("name"):
+				var event_name: String = str(_pick_value(raw_event, ["data", "text", "name"], ""))
+				if not event_name.is_empty():
+					return event_name
+	return "Track %02d" % [track_index + 1]
+
+
+## tempo 字段可能是 BPM，也可能已经是微秒
+func _coerce_tempo_us_per_quarter(raw_tempo: Variant) -> int:
+	var tempo_value: int = int(raw_tempo)
+	if tempo_value <= 0:
+		return 0
+	if tempo_value < 2000:
+		return int(round(60000000.0 / float(max(tempo_value, 1))))
+	return tempo_value
+
+
 ## 提取事件类型，兼容字符串和常见数字写法
 func _extract_event_type(raw_event: Variant) -> String:
 	var subtype: Variant = _pick_value(raw_event, ["subtype", "type", "message_type"], "")
@@ -283,6 +343,8 @@ func _extract_event_type(raw_event: Variant) -> String:
 			return "tempo"
 		if text.contains("program"):
 			return "program_change"
+		if text.contains("meta"):
+			return "meta"
 		return text
 
 	var numeric_subtype: int = int(subtype)
@@ -302,8 +364,21 @@ func _extract_event_tick(raw_event: Variant, running_tick: int) -> int:
 	var absolute_tick: Variant = _pick_value(raw_event, ["tick", "absolute_tick", "time", "timestamp"], null)
 	if absolute_tick != null:
 		return max(int(absolute_tick), 0)
-	var delta_tick: int = int(_pick_value(raw_event, ["delta", "delta_ticks"], 0))
+	var delta_tick: int = int(_pick_value(raw_event, ["delta", "delta_ticks", "delta_time"], 0))
 	return max(running_tick + delta_tick, 0)
+
+
+## 尝试把绝对路径转回项目内的 `res://`
+func _try_convert_to_res_path(path: String) -> String:
+	var project_root: String = ProjectSettings.globalize_path("res://")
+	var normalized_project_root: String = project_root.replace("\\", "/").trim_suffix("/")
+	var normalized_path: String = path.replace("\\", "/")
+	if not normalized_path.begins_with(normalized_project_root):
+		return ""
+	var relative_path: String = normalized_path.trim_prefix(normalized_project_root)
+	if relative_path.begins_with("/"):
+		relative_path = relative_path.trim_prefix("/")
+	return "res://%s" % relative_path
 
 
 ## 把 tick 差值转成秒
