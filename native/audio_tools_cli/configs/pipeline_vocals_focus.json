@@ -1,0 +1,19 @@
+{
+  "name": "pipeline_vocals_focus",
+  "target_stems": ["vocals", "other"],
+  "melodic_min_rms": 0.012,
+  "drum_min_rms": 0.02,
+  "drum_min_flux": 0.015,
+  "instrument_hint_overrides": {
+    "vocals": "lead",
+    "other": "keys"
+  },
+  "stem_filters": {
+    "vocals": "highpass=f=260,lowpass=f=4200",
+    "other": "highpass=f=220,lowpass=f=5200"
+  },
+  "notes": [
+    "Use this when you mainly care about vocals and harmonic bed.",
+    "Pipeline will keep vocals and other stems."
+  ]
+}
