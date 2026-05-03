@@ -45,6 +45,18 @@ struct TrackMidiSpec
     std::vector<NoteEvent> notes;
 };
 
+struct RuntimeConfig
+{
+    std::vector<std::string> target_stems;
+    std::map<std::string, std::string> stem_filters;
+    std::map<std::string, std::string> instrument_hint_overrides;
+    std::vector<std::string> skip_stems;
+    std::string transcribe_instrument_hint;
+    double melodic_min_rms = 0.015;
+    double drum_min_rms = 0.02;
+    double drum_min_flux = 0.015;
+};
+
 std::string path_text(const fs::path &path)
 {
     return path.generic_string();
@@ -78,6 +90,91 @@ std::string read_text_file(const fs::path &path)
     std::ostringstream buffer;
     buffer << input.rdbuf();
     return buffer.str();
+}
+
+std::vector<std::string> parse_string_array(const std::string &text, const std::string &key)
+{
+    std::vector<std::string> values;
+    const std::regex block_regex("\"" + key + R"("\s*:\s*\[([^\]]*)\])");
+    std::smatch block_match;
+    if (!std::regex_search(text, block_match, block_regex))
+    {
+        return values;
+    }
+
+    const std::regex value_regex(R"("([^"]+)")");
+    const std::string block_text = block_match[1].str();
+    for (std::sregex_iterator iterator(block_text.begin(), block_text.end(), value_regex), end; iterator != end; ++iterator)
+    {
+        values.push_back((*iterator)[1].str());
+    }
+    return values;
+}
+
+std::map<std::string, std::string> parse_string_map(const std::string &text, const std::string &key)
+{
+    std::map<std::string, std::string> values;
+    const std::regex block_regex("\"" + key + R"("\s*:\s*\{([^}]*)\})");
+    std::smatch block_match;
+    if (!std::regex_search(text, block_match, block_regex))
+    {
+        return values;
+    }
+
+    const std::regex pair_regex(R"("([^"]+)"\s*:\s*"([^"]*)")");
+    const std::string block_text = block_match[1].str();
+    for (std::sregex_iterator iterator(block_text.begin(), block_text.end(), pair_regex), end; iterator != end; ++iterator)
+    {
+        values[(*iterator)[1].str()] = (*iterator)[2].str();
+    }
+    return values;
+}
+
+double parse_number_value(const std::string &text, const std::string &key, double default_value)
+{
+    const std::regex number_regex("\"" + key + R"("\s*:\s*([0-9]+(?:\.[0-9]+)?))");
+    std::smatch match;
+    if (!std::regex_search(text, match, number_regex))
+    {
+        return default_value;
+    }
+    return std::stod(match[1].str());
+}
+
+std::string parse_string_value(const std::string &text, const std::string &key, const std::string &default_value)
+{
+    const std::regex string_regex("\"" + key + R"("\s*:\s*"([^"]*)")");
+    std::smatch match;
+    if (!std::regex_search(text, match, string_regex))
+    {
+        return default_value;
+    }
+    return match[1].str();
+}
+
+RuntimeConfig load_runtime_config(const fs::path &path)
+{
+    RuntimeConfig config;
+    if (path.empty() || !fs::exists(path))
+    {
+        return config;
+    }
+
+    const std::string text = read_text_file(path);
+    if (text.empty())
+    {
+        return config;
+    }
+
+    config.target_stems = parse_string_array(text, "target_stems");
+    config.skip_stems = parse_string_array(text, "skip_stems");
+    config.stem_filters = parse_string_map(text, "stem_filters");
+    config.instrument_hint_overrides = parse_string_map(text, "instrument_hint_overrides");
+    config.transcribe_instrument_hint = parse_string_value(text, "instrument_hint", config.transcribe_instrument_hint);
+    config.melodic_min_rms = parse_number_value(text, "melodic_min_rms", config.melodic_min_rms);
+    config.drum_min_rms = parse_number_value(text, "drum_min_rms", config.drum_min_rms);
+    config.drum_min_flux = parse_number_value(text, "drum_min_flux", config.drum_min_flux);
+    return config;
 }
 
 bool write_text_file(const fs::path &path, const std::string &text)
@@ -154,15 +251,35 @@ ModelInfo pick_model(const std::vector<ModelInfo> &models, const std::string &ta
 
 std::string model_to_json(const ModelInfo &model)
 {
+    std::error_code error;
+    const bool model_exists = !model.resolved_path.empty() && fs::exists(model.resolved_path, error);
     std::ostringstream output;
     output << "{"
            << "\"name\":" << json_quote(model.name) << ","
            << "\"task\":" << json_quote(model.task) << ","
            << "\"relative_path\":" << json_quote(model.relative_path) << ","
+           << "\"resolved_path\":" << json_quote(path_text(model.resolved_path)) << ","
            << "\"runtime\":" << json_quote(model.runtime) << ","
            << "\"expected_sample_rate\":" << model.expected_sample_rate << ","
-           << "\"enabled\":" << (model.enabled ? "true" : "false")
+           << "\"enabled\":" << (model.enabled ? "true" : "false") << ","
+           << "\"exists\":" << (model_exists ? "true" : "false")
            << "}";
+    return output.str();
+}
+
+std::string models_to_json(const std::vector<ModelInfo> &models)
+{
+    std::ostringstream output;
+    output << "[";
+    for (std::size_t index = 0; index < models.size(); ++index)
+    {
+        if (index > 0)
+        {
+            output << ",";
+        }
+        output << model_to_json(models[index]);
+    }
+    output << "]";
     return output.str();
 }
 
@@ -444,6 +561,28 @@ std::string infer_instrument_hint(const std::string &stem_name)
     return "piano";
 }
 
+std::string default_filter_for_stem(const std::string &stem_name)
+{
+    const std::string instrument_hint = infer_instrument_hint(stem_name);
+    if (instrument_hint == "drums")
+    {
+        return "highpass=f=120,lowpass=f=8000";
+    }
+    if (instrument_hint == "bass")
+    {
+        return "lowpass=f=220";
+    }
+    if (instrument_hint == "lead")
+    {
+        return "highpass=f=300,lowpass=f=3500";
+    }
+    if (stem_name == "other")
+    {
+        return "highpass=f=220,lowpass=f=5000";
+    }
+    return "highpass=f=220,lowpass=f=5000";
+}
+
 int program_for_hint(const std::string &instrument_hint)
 {
     if (instrument_hint == "bass")
@@ -537,7 +676,7 @@ int frequency_to_midi(double frequency)
     return static_cast<int>(std::lround(midi));
 }
 
-std::vector<NoteEvent> transcribe_melodic(const WavData &wav, const std::string &stem_name)
+std::vector<NoteEvent> transcribe_melodic(const WavData &wav, const std::string &stem_name, double min_rms)
 {
     std::vector<NoteEvent> notes;
     const std::vector<float> mono = to_mono_samples(wav);
@@ -560,7 +699,7 @@ std::vector<NoteEvent> transcribe_melodic(const WavData &wav, const std::string 
     {
         const double time_seconds = static_cast<double>(start) / static_cast<double>(wav.sample_rate);
         const double rms = frame_rms(mono, start, frame_size);
-        if (rms < 0.015)
+        if (rms < min_rms)
         {
             if (has_active_note)
             {
@@ -620,7 +759,7 @@ std::vector<NoteEvent> transcribe_melodic(const WavData &wav, const std::string 
     return notes;
 }
 
-std::vector<NoteEvent> transcribe_drums(const WavData &wav, const std::string &stem_name)
+std::vector<NoteEvent> transcribe_drums(const WavData &wav, const std::string &stem_name, double min_rms, double min_flux)
 {
     std::vector<NoteEvent> notes;
     const std::vector<float> mono = to_mono_samples(wav);
@@ -641,7 +780,7 @@ std::vector<NoteEvent> transcribe_drums(const WavData &wav, const std::string &s
         const double flux = rms - previous_rms;
         previous_rms = rms;
 
-        if (rms < 0.02 || flux < 0.015)
+        if (rms < min_rms || flux < min_flux)
         {
             continue;
         }
@@ -864,11 +1003,19 @@ StemInfo make_stem_info(const std::string &name, const fs::path &path)
     return stem;
 }
 
-TrackInfo transcribe_file_to_outputs(const fs::path &input_audio_path, const fs::path &output_dir)
+TrackInfo transcribe_file_to_outputs(const fs::path &input_audio_path, const fs::path &output_dir, const RuntimeConfig &config)
 {
     TrackInfo track;
     track.stem_name = input_audio_path.stem().string();
     track.instrument_hint = infer_instrument_hint(track.stem_name);
+    if (!config.transcribe_instrument_hint.empty())
+    {
+        track.instrument_hint = config.transcribe_instrument_hint;
+    }
+    if (config.instrument_hint_overrides.count(track.stem_name) > 0)
+    {
+        track.instrument_hint = config.instrument_hint_overrides.at(track.stem_name);
+    }
 
     const fs::path prepared_dir = output_dir / "prepared";
     const fs::path prepared_wav = prepared_dir / "analysis_22050.wav";
@@ -885,11 +1032,11 @@ TrackInfo transcribe_file_to_outputs(const fs::path &input_audio_path, const fs:
 
     if (track.instrument_hint == "drums")
     {
-        track.notes = transcribe_drums(wav, track.stem_name);
+        track.notes = transcribe_drums(wav, track.stem_name, config.drum_min_rms, config.drum_min_flux);
     }
     else
     {
-        track.notes = transcribe_melodic(wav, track.stem_name);
+        track.notes = transcribe_melodic(wav, track.stem_name, config.melodic_min_rms);
     }
 
     track.note_count = static_cast<int>(track.notes.size());
@@ -988,6 +1135,7 @@ bool write_error_manifest(const CommandContext &context, const std::string &erro
            << "  \"command\": " << json_quote(context.command) << ",\n"
            << "  \"input_audio\": " << json_quote(path_text(context.input_audio_path)) << ",\n"
            << "  \"output_dir\": " << json_quote(path_text(context.output_dir)) << ",\n"
+           << "  \"config_path\": " << json_quote(path_text(context.config_path)) << ",\n"
            << "  \"error\": " << json_quote(error_message) << ",\n"
            << "  \"logs\": " << logs_to_json(logs) << "\n"
            << "}\n";
@@ -1003,6 +1151,7 @@ bool write_separate_manifest(const CommandContext &context, const ModelInfo &mod
            << "  \"command\": \"separate\",\n"
            << "  \"input_audio\": " << json_quote(path_text(context.input_audio_path)) << ",\n"
            << "  \"output_dir\": " << json_quote(path_text(context.output_dir)) << ",\n"
+           << "  \"config_path\": " << json_quote(path_text(context.config_path)) << ",\n"
            << "  \"model\": " << model_to_json(model) << ",\n"
            << "  \"stems\": " << stems_to_json(stems) << ",\n"
            << "  \"logs\": " << logs_to_json(logs) << "\n"
@@ -1019,6 +1168,7 @@ bool write_transcribe_manifest(const CommandContext &context, const ModelInfo &m
            << "  \"command\": \"transcribe\",\n"
            << "  \"input_audio\": " << json_quote(path_text(context.input_audio_path)) << ",\n"
            << "  \"output_dir\": " << json_quote(path_text(context.output_dir)) << ",\n"
+           << "  \"config_path\": " << json_quote(path_text(context.config_path)) << ",\n"
            << "  \"model\": " << model_to_json(model) << ",\n"
            << "  \"tracks\": " << tracks_to_json(tracks) << ",\n"
            << "  \"merged_midi_path\": " << json_quote(path_text(merged_midi_path)) << ",\n"
@@ -1043,6 +1193,7 @@ bool write_pipeline_manifest(
            << "  \"command\": \"pipeline\",\n"
            << "  \"input_audio\": " << json_quote(path_text(context.input_audio_path)) << ",\n"
            << "  \"output_dir\": " << json_quote(path_text(context.output_dir)) << ",\n"
+           << "  \"config_path\": " << json_quote(path_text(context.config_path)) << ",\n"
            << "  \"model\": {\n"
            << "    \"separate\": " << model_to_json(separate_model) << ",\n"
            << "    \"transcribe\": " << model_to_json(transcribe_model) << "\n"
@@ -1051,11 +1202,13 @@ bool write_pipeline_manifest(
            << "  \"tracks\": " << tracks_to_json(tracks) << ",\n"
            << "  \"merged_midi_path\": " << json_quote(path_text(merged_midi_path)) << ",\n"
            << "  \"separation\": {\n"
-           << "    \"model\": " << model_to_json(separate_model) << ",\n"
+            << "    \"model\": " << model_to_json(separate_model) << ",\n"
+           << "    \"output_dir\": " << json_quote(path_text(context.output_dir / "separation")) << ",\n"
            << "    \"stems\": " << stems_to_json(stems) << "\n"
            << "  },\n"
            << "  \"transcription\": {\n"
-           << "    \"model\": " << model_to_json(transcribe_model) << ",\n"
+            << "    \"model\": " << model_to_json(transcribe_model) << ",\n"
+           << "    \"output_dir\": " << json_quote(path_text(context.output_dir / "transcription")) << ",\n"
            << "    \"tracks\": " << tracks_to_json(tracks) << ",\n"
            << "    \"merged_midi_path\": " << json_quote(path_text(merged_midi_path)) << "\n"
            << "  },\n"
@@ -1077,6 +1230,7 @@ int run_doctor(const CommandContext &context)
     logs.push_back("registry=" + path_text(context.model_registry_path));
     logs.push_back(std::string("ffmpeg=") + (ffmpeg_ok ? "ok" : "missing"));
     logs.push_back("models=" + std::to_string(models.size()));
+    logs.push_back("config=" + path_text(context.config_path));
 
     std::ostringstream output;
     output << "{\n"
@@ -1085,6 +1239,10 @@ int run_doctor(const CommandContext &context)
            << "  \"command\": \"doctor\",\n"
            << "  \"input_audio\": \"\",\n"
            << "  \"output_dir\": " << json_quote(path_text(context.output_dir)) << ",\n"
+           << "  \"config_path\": " << json_quote(path_text(context.config_path)) << ",\n"
+           << "  \"registry_path\": " << json_quote(path_text(context.model_registry_path)) << ",\n"
+           << "  \"ffmpeg_available\": " << (ffmpeg_ok ? "true" : "false") << ",\n"
+           << "  \"models\": " << models_to_json(models) << ",\n"
            << "  \"logs\": " << logs_to_json(logs) << "\n"
            << "}\n";
     write_text_file(context.output_dir / kManifestFileName, output.str());
@@ -1096,6 +1254,7 @@ int run_separate(const CommandContext &context)
 {
     ensure_directory(context.output_dir);
     std::vector<std::string> logs;
+    const RuntimeConfig config = load_runtime_config(context.config_path);
 
     if (!fs::exists(context.input_audio_path))
     {
@@ -1111,6 +1270,7 @@ int run_separate(const CommandContext &context)
 
     const std::vector<ModelInfo> models = load_model_registry(context.model_registry_path);
     const ModelInfo model = pick_model(models, "separate", "heuristic_separate_small");
+    logs.push_back("config=" + path_text(context.config_path));
     emit_progress("separate", 0.05, "开始预处理");
 
     const fs::path prepared_dir = context.output_dir / "work";
@@ -1123,16 +1283,36 @@ int run_separate(const CommandContext &context)
     }
 
     const fs::path stems_dir = context.output_dir / "stems";
-    const std::array<std::pair<std::string, std::string>, 4> stem_filters = {
-        std::make_pair("drums", "highpass=f=120,lowpass=f=8000"),
-        std::make_pair("bass", "lowpass=f=220"),
-        std::make_pair("other", "highpass=f=220,lowpass=f=5000"),
-        std::make_pair("vocals", "highpass=f=300,lowpass=f=3500")};
+    std::vector<std::string> requested_stems = config.target_stems;
+    if (requested_stems.empty())
+    {
+        requested_stems = {"drums", "bass", "other", "vocals"};
+    }
+
+    std::vector<std::pair<std::string, std::string>> stem_filters;
+    stem_filters.reserve(requested_stems.size());
+    for (const std::string &stem_name : requested_stems)
+    {
+        stem_filters.emplace_back(stem_name, default_filter_for_stem(stem_name));
+    }
+
+    for (auto &item : stem_filters)
+    {
+        if (config.stem_filters.count(item.first) > 0)
+        {
+            item.second = config.stem_filters.at(item.first);
+        }
+    }
 
     std::vector<StemInfo> stems;
     for (std::size_t index = 0; index < stem_filters.size(); ++index)
     {
         const auto &item = stem_filters[index];
+        if (std::find(config.skip_stems.begin(), config.skip_stems.end(), item.first) != config.skip_stems.end())
+        {
+            logs.push_back("skip_stem=" + item.first);
+            continue;
+        }
         emit_progress("separate", 0.20 + 0.18 * static_cast<double>(index), "生成 " + item.first);
         const fs::path stem_path = stems_dir / (item.first + ".wav");
         if (!run_ffmpeg_filter(prepared_wav, stem_path, item.second))
@@ -1154,6 +1334,7 @@ int run_transcribe(const CommandContext &context)
 {
     ensure_directory(context.output_dir);
     std::vector<std::string> logs;
+    const RuntimeConfig config = load_runtime_config(context.config_path);
 
     if (!fs::exists(context.input_audio_path))
     {
@@ -1169,9 +1350,10 @@ int run_transcribe(const CommandContext &context)
 
     const std::vector<ModelInfo> models = load_model_registry(context.model_registry_path);
     const ModelInfo model = pick_model(models, "transcribe", "heuristic_transcribe_small");
+    logs.push_back("config=" + path_text(context.config_path));
     emit_progress("transcribe", 0.10, "开始转谱");
 
-    TrackInfo track = transcribe_file_to_outputs(context.input_audio_path, context.output_dir);
+    TrackInfo track = transcribe_file_to_outputs(context.input_audio_path, context.output_dir, config);
     if (track.midi_path.empty())
     {
         logs.push_back("transcribe returned empty");
@@ -1203,6 +1385,7 @@ int run_pipeline(const CommandContext &context)
 {
     ensure_directory(context.output_dir);
     std::vector<std::string> logs;
+    const RuntimeConfig config = load_runtime_config(context.config_path);
 
     if (!fs::exists(context.input_audio_path))
     {
@@ -1219,6 +1402,7 @@ int run_pipeline(const CommandContext &context)
     const std::vector<ModelInfo> models = load_model_registry(context.model_registry_path);
     const ModelInfo separate_model = pick_model(models, "separate", "heuristic_separate_small");
     const ModelInfo transcribe_model = pick_model(models, "transcribe", "heuristic_transcribe_small");
+    logs.push_back("config=" + path_text(context.config_path));
 
     emit_progress("pipeline", 0.05, "开始分离");
     const CommandContext separate_context = {"separate", context.input_audio_path, context.output_dir / "separation", context.config_path, context.executable_path, context.executable_dir, context.model_registry_path};
@@ -1230,7 +1414,11 @@ int run_pipeline(const CommandContext &context)
     }
 
     const fs::path stems_dir = separate_context.output_dir / "stems";
-    const std::array<std::string, 4> stem_names = {"drums", "bass", "other", "vocals"};
+    std::vector<std::string> stem_names = config.target_stems;
+    if (stem_names.empty())
+    {
+        stem_names = {"drums", "bass", "other", "vocals"};
+    }
     std::vector<StemInfo> stems;
     for (const std::string &name : stem_names)
     {
@@ -1255,7 +1443,7 @@ int run_pipeline(const CommandContext &context)
     {
         const StemInfo &stem = stems[index];
         emit_progress("pipeline", 0.55 + 0.10 * static_cast<double>(index), "转谱 " + stem.name);
-        const TrackInfo track = transcribe_file_to_outputs(stem.audio_path, context.output_dir / "transcription" / stem.name);
+        const TrackInfo track = transcribe_file_to_outputs(stem.audio_path, context.output_dir / "transcription" / stem.name, config);
         if (track.midi_path.empty())
         {
             logs.push_back("transcribe failed: " + stem.name);
