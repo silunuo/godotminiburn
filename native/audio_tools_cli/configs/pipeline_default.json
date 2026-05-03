@@ -1,0 +1,27 @@
+{
+  "name": "pipeline_default",
+  "target_stems": ["drums", "bass", "other", "vocals"],
+  "melodic_min_rms": 0.015,
+  "drum_min_rms": 0.02,
+  "drum_min_flux": 0.015,
+  "skip_stems": [],
+  "stem_filters": {
+    "drums": "highpass=f=120,lowpass=f=8000",
+    "bass": "lowpass=f=220",
+    "other": "highpass=f=220,lowpass=f=5000",
+    "vocals": "highpass=f=300,lowpass=f=3500"
+  },
+  "notes": [
+    "Reads skip_stems, stem_filters, and rms thresholds.",
+    "Keep extending this file when more runtime knobs are added."
+  ],
+  "tasks": {
+    "separate": {
+      "target_stems": ["drums", "bass", "other", "vocals"]
+    },
+    "transcribe": {
+      "melodic_mode": "heuristic_pitch",
+      "drum_mode": "heuristic_onset"
+    }
+  }
+}
