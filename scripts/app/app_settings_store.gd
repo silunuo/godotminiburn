@@ -12,7 +12,9 @@ const KEY_RECENT_LIBRARY: String = "recent_library"
 const KEY_EXPORT_DIR: String = "export_dir"
 const KEY_NATIVE_EXECUTABLE: String = "native_executable"
 const KEY_NATIVE_OUTPUT_ROOT: String = "native_output_root"
+const KEY_NATIVE_CONFIG_PATH: String = "native_config_path"
 const KEY_LAST_AUDIO_INPUT: String = "last_audio_input"
+const KEY_LAST_RESULT_DIR: String = "last_result_dir"
 const KEY_ROUTE_CACHE: String = "route_cache"
 
 
@@ -95,6 +97,16 @@ func set_native_output_root(path: String) -> void:
 	_set_value(KEY_NATIVE_OUTPUT_ROOT, path)
 
 
+## 原生任务配置路径
+func get_native_config_path() -> String:
+	return str(_get_value(KEY_NATIVE_CONFIG_PATH, ""))
+
+
+## 记录原生任务配置路径
+func set_native_config_path(path: String) -> void:
+	_set_value(KEY_NATIVE_CONFIG_PATH, path)
+
+
 ## 最近一次输入的音频路径
 func get_last_audio_input() -> String:
 	return str(_get_value(KEY_LAST_AUDIO_INPUT, ""))
@@ -103,6 +115,16 @@ func get_last_audio_input() -> String:
 ## 记录最近一次输入的音频路径
 func set_last_audio_input(path: String) -> void:
 	_set_value(KEY_LAST_AUDIO_INPUT, path)
+
+
+## 最近一次任务结果目录
+func get_last_result_dir() -> String:
+	return str(_get_value(KEY_LAST_RESULT_DIR, ""))
+
+
+## 记录最近一次任务结果目录
+func set_last_result_dir(path: String) -> void:
+	_set_value(KEY_LAST_RESULT_DIR, path)
 
 
 # ============================================================
